@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/konklave-core", "crates/konklave-adapters", "crates/konklave"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+konklave-core = { path = "crates/konklave-core" }
+konklave-adapters = { path = "crates/konklave-adapters" }
+anyhow = "1"
+base64 = "0.22"
+axum = { version = "0.8", features = ["ws"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+getrandom = "0.3"
+# Only for Linux: the symbol in the notification area, over D-Bus and without GTK.
+ksni = "0.3"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The same version that axum brings along.
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+strip = true
+lto = "thin"

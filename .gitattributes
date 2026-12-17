@@ -1,0 +1,2 @@
+crates/konklave-core/texts/* text eol=lf
+*.sh text eol=lf

@@ -1,0 +1,126 @@
+//! Running without a terminal, and reaching a Konklave that already runs a room.
+
+use crate::logs;
+use anyhow::{Context, Result, bail};
+use konklave_adapters::private_dir;
+use konklave_core::human;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+/// How a later start reaches the Konklave that runs a room. Lies in a folder that only the human can read.
+#[derive(Serialize, Deserialize)]
+pub struct Control {
+    pub port: u16,
+    pub secret: String,
+}
+
+impl Control {
+    pub fn write(&self, file: &Path) -> Result<()> {
+        private_dir(file.parent().context("no folder")?)?;
+        Ok(fs::write(file, serde_json::to_string(self)?)?)
+    }
+
+    pub fn read(file: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(file).ok()?).ok()
+    }
+
+    /// Asks the running Konklave to `open` its window or to `stop`.
+    pub async fn ask(&self, action: &str) -> Result<()> {
+        let request = format!(
+            "POST /control/{action} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n",
+            self.port, self.secret
+        );
+        let talk = async {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).await?;
+            anyhow::Ok(answer)
+        };
+        let answer = timeout(Duration::from_secs(10), talk).await;
+        match answer {
+            Ok(Ok(answer)) if answer.starts_with(b"HTTP/1.1 204") => Ok(()),
+            _ => bail!(human!("start.no_answer")),
+        }
+    }
+}
+
+/// Starts this program once more, with the same arguments, but without a terminal. `log` receives its
+/// messages if the system keeps none.
+pub fn detach(log: &Path, window: bool) -> Result<Child> {
+    let own = ["--background", "--no-daemon", "--detached", "--no-update", "--no-open"];
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(std::env::args_os().skip(1).filter(|arg| !own.iter().any(|flag| arg == flag)));
+    command.args(["--detached", "--no-update"]);
+    if !window {
+        command.arg("--no-open");
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(messages(log)?);
+    apart(&mut command);
+    Ok(command.spawn()?)
+}
+
+/// Starts the program anew, after this one has let go of the room. `log`: this one runs without a terminal, and
+/// so will the new one. Open windows find the new one by themselves, so it opens none.
+pub fn relaunch(program: &Path, log: Option<&Path>) -> Result<()> {
+    let Some(log) = log else { return crate::update::restart(program, &["--no-open"]) };
+    let mut command = Command::new(program);
+    command.args(std::env::args_os().skip(1).filter(|arg| arg != "--no-open")).arg("--no-open");
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(messages(log)?);
+    apart(&mut command);
+    command.spawn()?;
+    Ok(())
+}
+
+fn messages(file: &Path) -> Result<Stdio> {
+    if logs::kept_by_system() {
+        return Ok(Stdio::null());
+    }
+    Ok(fs::OpenOptions::new().create(true).append(true).open(file)?.into())
+}
+
+/// Keeps a new process apart from the terminal of this one.
+fn apart(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A console without a window, which the models inherit, and a group of its own: Ctrl+C in the terminal of
+        // the human does not reach it.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        keep_output();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+}
+
+/// Windows hands every inheritable handle to a new process, not only the three it is told to use. A script that
+/// reads our output would then wait for the process in the background instead of for us.
+#[cfg(windows)]
+fn keep_output() {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::raw::HANDLE;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: HANDLE, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    let handles =
+        [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()];
+    for handle in handles {
+        // SAFETY: Only changes a flag of a handle of this process. An invalid handle is reported as an error.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
