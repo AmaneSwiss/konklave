@@ -58,11 +58,12 @@ impl Control {
 pub fn detach(log: &Path, window: bool) -> Result<Child> {
     let own = ["--background", "--no-daemon", "--detached", "--no-update", "--no-open"];
     let mut command = Command::new(std::env::current_exe()?);
-    command.args(std::env::args_os().skip(1).filter(|arg| !own.iter().any(|flag| arg == flag)));
+    // In front, because after a "--" they would be folders.
     command.args(["--detached", "--no-update"]);
     if !window {
         command.arg("--no-open");
     }
+    command.args(std::env::args_os().skip(1).filter(|arg| !own.iter().any(|flag| arg == flag)));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(messages(log)?);
     apart(&mut command);
     Ok(command.spawn()?)
@@ -73,7 +74,7 @@ pub fn detach(log: &Path, window: bool) -> Result<Child> {
 pub fn relaunch(program: &Path, log: Option<&Path>) -> Result<()> {
     let Some(log) = log else { return crate::update::restart(program, &["--no-open"]) };
     let mut command = Command::new(program);
-    command.args(std::env::args_os().skip(1).filter(|arg| arg != "--no-open")).arg("--no-open");
+    command.arg("--no-open").args(std::env::args_os().skip(1).filter(|arg| arg != "--no-open"));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(messages(log)?);
     apart(&mut command);
     command.spawn()?;
