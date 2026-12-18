@@ -110,7 +110,8 @@ async fn run(args: Args) -> Result<()> {
         bail!(human!("start.no_folder", path = project.display()));
     }
     let data_dir = match args.data_dir.clone() {
-        Some(dir) => dir,
+        // The programs run in the folder of the project and get paths below this one.
+        Some(dir) => std::path::absolute(dir)?,
         None => default_data_dir()?,
     };
     private_dir(&data_dir)?;
