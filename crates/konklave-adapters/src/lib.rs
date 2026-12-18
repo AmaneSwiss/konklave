@@ -3,6 +3,7 @@
 mod abacus;
 mod accounts;
 mod acp;
+mod antigravity;
 mod chats;
 mod claude;
 mod codex;

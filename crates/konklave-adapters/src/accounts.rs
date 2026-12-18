@@ -3,12 +3,14 @@
 //! Every program does that itself, in the browser or in a window of its own. Konklave only starts its command and asks afterwards whether it
 //! worked. It never sees credentials.
 
+use crate::antigravity;
 use crate::platform::find;
 use crate::process::without_session;
 use crate::{redact, sim, unknown};
 use anyhow::{Context, Result, bail};
 use konklave_core::human;
 use serde_json::Value;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,7 +54,11 @@ pub async fn signed_in(harness: &str) -> Result<bool> {
         "sim" => return Ok(sim::signed_in()),
         other => bail!(unknown(other)),
     };
-    let output = command(harness, args)?.stdin(Stdio::null()).output();
+    let mut command = command(harness, args)?;
+    if harness == "antigravity" {
+        antigravity::for_status(&mut command);
+    }
+    let output = command.stdin(Stdio::null()).output();
     let output = timeout(CHECK_TIMEOUT, output).await.with_context(|| human!("program.silent"))??;
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let answer = if harness == "claude" {
@@ -76,8 +82,12 @@ pub async fn signed_in(harness: &str) -> Result<bool> {
 }
 
 /// Starts the sign-in of the program and waits until it is done. `link` receives the page, in case the browser did
-/// not open. Whoever drops the future ends the program.
-pub async fn sign_in(harness: &str, link: impl Fn(String) + Clone + Send + 'static) -> Result<()> {
+/// not open. Whoever drops the future ends the program. `data_dir`: folder of Konklave.
+pub async fn sign_in(
+    harness: &str,
+    data_dir: &Path,
+    link: impl Fn(String) + Clone + Send + 'static,
+) -> Result<()> {
     let args: &[&str] = match harness {
         "claude" => &["auth", "login"],
         "codex" | "antigravity" => &["login"],
@@ -86,7 +96,11 @@ pub async fn sign_in(harness: &str, link: impl Fn(String) + Clone + Send + 'stat
         "sim" => return sim::sign_in(link).await,
         other => bail!(unknown(other)),
     };
-    let mut child = command(harness, args)?
+    let mut command = command(harness, args)?;
+    if harness == "antigravity" {
+        antigravity::for_sign_in(&mut command, data_dir)?;
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .spawn()
         .with_context(|| human!("program.not_started", program = program(harness)))?;

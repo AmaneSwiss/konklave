@@ -5,15 +5,16 @@
 //!
 //! Antigravity writes inside of the project without asking, whatever the mode. Only a rule in its settings changes
 //! that, and `agy acp` reads settings from disk only. So it gets a folder of its own in place of `~/.gemini`, with
-//! such a rule. The sign-in is in the keyring of the system and applies there too. The human's own settings, rules
-//! and chats of Antigravity do not: what Konklave starts keeps its chats in that folder.
+//! such a rule, see `antigravity.rs`. The human's own settings, rules and chats of Antigravity do not apply there: what
+//! Konklave starts keeps its chats in that folder.
 //!
 //! opencode asks for nothing unless its configuration says so. It takes configuration from the environment as well, so
 //! its files stay as they are, and its chats are the ones the human sees in opencode too.
 
+use crate::antigravity;
 use crate::chats::{Chat, title_of};
 use crate::images::Images;
-use crate::platform::{private_dir, program, write_private};
+use crate::platform::{program, write_private};
 use crate::process::JsonProcess;
 use crate::{Launch, MCP_NAME, Out, clip, percent, role_text, used};
 use anyhow::{Context, Result, anyhow, bail};
@@ -47,14 +48,14 @@ impl Agent {
 
     pub fn program(self) -> &'static str {
         match self {
-            Self::Antigravity => "agy",
+            Self::Antigravity => antigravity::PROGRAM,
             Self::Opencode => "opencode",
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Self::Antigravity => "Antigravity",
+            Self::Antigravity => antigravity::NAME,
             Self::Opencode => "opencode",
         }
     }
@@ -71,7 +72,7 @@ pub async fn run(
     mut commands: UnboundedReceiver<AgentCommand>,
 ) -> Result<()> {
     let mut process = match agent {
-        Agent::Antigravity => antigravity(&launch.cwd, &home(&launch.copies))?,
+        Agent::Antigravity => antigravity::serve(&launch.cwd, &home(&launch.copies))?,
         Agent::Opencode => opencode(&launch.cwd, Some(&launch))?,
     };
     let mut early = Vec::new();
@@ -108,18 +109,6 @@ fn home(copies: &Path) -> PathBuf {
     copies.parent().unwrap_or(copies).join("antigravity")
 }
 
-/// Makes Antigravity ask before it writes. Konklave answers by the right to write.
-const SETTINGS: &str = r#"{"permissions": {"ask": ["write_file(*)"]}}"#;
-
-fn antigravity(cwd: &Path, home: &Path) -> Result<JsonProcess> {
-    let settings = home.join("antigravity-cli");
-    private_dir(&settings)?;
-    std::fs::write(settings.join("settings.json"), SETTINGS)?;
-    let mut command = Command::new(program(Agent::Antigravity.program()));
-    command.arg("acp").arg("--gemini-dir").arg(home).current_dir(cwd);
-    JsonProcess::spawn(Agent::Antigravity.name(), command)
-}
-
 /// With `launch`, opencode knows its role and asks before it writes, runs a command, fetches a page or leaves the
 /// project. Tools of MCP servers that the human does not trust ask as well.
 fn opencode(cwd: &Path, launch: Option<&Launch>) -> Result<JsonProcess> {
@@ -142,7 +131,7 @@ fn opencode(cwd: &Path, launch: Option<&Launch>) -> Result<JsonProcess> {
 /// Asks for models and effort levels. A session without a message leaves no chat behind.
 pub async fn catalog(agent: Agent, cwd: &Path, runtime_dir: &Path) -> Result<Vec<ModelInfo>> {
     let mut process = match agent {
-        Agent::Antigravity => antigravity(cwd, &runtime_dir.join("antigravity"))?,
+        Agent::Antigravity => antigravity::serve(cwd, &runtime_dir.join("antigravity"))?,
         Agent::Opencode => opencode(cwd, None)?,
     };
     let early = &mut Vec::new();
@@ -177,7 +166,7 @@ pub async fn chats(
     remove: &[String],
 ) -> Result<(Vec<Chat>, Option<String>)> {
     let mut process = match agent {
-        Agent::Antigravity => antigravity(cwd, &home(copies))?,
+        Agent::Antigravity => antigravity::serve(cwd, &home(copies))?,
         Agent::Opencode => opencode(cwd, None)?,
     };
     let early = &mut Vec::new();

@@ -782,11 +782,12 @@ impl Hub {
         }
         self.sign_ins += 1;
         let (id, tx, name) = (self.sign_ins, self.messages.clone(), harness.clone());
+        let data_dir = self.data_dir.clone();
         let task = tokio::spawn(async move {
             let sender = harness.clone();
             let report = move |news| drop(tx.send(HubMessage::Account { harness: sender.clone(), news }));
             let link = report.clone();
-            let done = sign_in(&harness, move |url| link(AccountNews::Link(id, url))).await;
+            let done = sign_in(&harness, &data_dir, move |url| link(AccountNews::Link(id, url))).await;
             report(AccountNews::Done(id, done.map_err(|e| format!("{e:#}"))));
         });
         self.signing_in.insert(name.clone(), (id, task.abort_handle()));
