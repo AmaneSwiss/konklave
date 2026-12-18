@@ -128,7 +128,7 @@ konklave /tmp --agent a=sim --agent b=sim
   Chinese and receive the result in English.
 - **Settings:** light, dark or like the system, four color themes, wake-ups per input, access level of new models.
 - **Chats:** every program keeps its own chats, and their number grows with every new session. The menu of a column lists
-  those of this project and removes them with one click.
+  those of this project and removes them one by one or all unused ones at once.
 - **Consumption** per model in the menu of its column: tokens read, from the cache and written.
 - **Restart:** waiting messages, tasks and triggers are kept, even after a crash. A task that was running counts as
   interrupted, and the model that requested it is told so.

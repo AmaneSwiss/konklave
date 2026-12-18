@@ -825,7 +825,8 @@ function Chats({ agent, onClose }) {
   useEffect(() => setLeaving([]), [found]);
   const remove = async (all) => { setLeaving([...leaving, ...all.map((c) => c.id)]); await ask(all.map((c) => c.id)); };
   const title = (chat) => chat.title || t("chats.untitled");
-  const old = chats.filter((c) => c.own && !c.used_by);
+  // Everything nobody in the room works with, whoever began it.
+  const old = chats.filter((c) => !c.used_by), foreign = old.filter((c) => !c.own).length;
   return html`<${Dialog} title=${t("chats.title", { program: PROGRAMS[agent.harness] ?? agent.harness })} onClose=${onClose}>
     <p class="note">${t("chats.intro", { program: PROGRAMS[agent.harness] ?? agent.harness })}</p>
     ${(error || found?.error) && html`<p class="error" role="alert">${error ?? found.error}</p>`}
@@ -835,7 +836,7 @@ function Chats({ agent, onClose }) {
       <span>${formatDay(chat.updated_at)}, ${formatTime(chat.updated_at)}${chat.used_by ? ` · ${t("chats.used_by", { name: chat.used_by })}` : chat.own ? "" : ` · ${t("chats.foreign")}`}</span></div>
       ${!chat.used_by && html`<button class="danger" disabled=${leaving.includes(chat.id)} aria-label=${t("chats.remove", { title: title(chat) })}
         onClick=${() => (chat.own || confirm(t("chats.foreign_confirm", { title: title(chat) }))) && remove([chat])}>${t("remove")}</button>`}</li>`)}</ul>
-    ${old.length > 1 && html`<div class="actions"><button class="danger" disabled=${leaving.length > 0} onClick=${() => confirm(t("chats.all_confirm", { count: old.length })) && remove(old)}>${t("chats.remove_all", { count: old.length })}</button></div>`}<//>`;
+    ${old.length > 1 && html`<div class="actions"><button class="danger" disabled=${leaving.length > 0} onClick=${() => confirm(t(foreign ? "chats.all_foreign_confirm" : "chats.all_confirm", { count: old.length, foreign })) && remove(old)}>${t("chats.remove_all", { count: old.length })}</button></div>`}<//>`;
 }
 
 function Settings({ onClose }) {

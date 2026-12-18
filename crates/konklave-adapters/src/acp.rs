@@ -22,6 +22,7 @@ use konklave_core::{Access, AgentCommand, AgentEvent, Choice, ImageId, ModelInfo
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -140,16 +141,32 @@ fn opencode(cwd: &Path, launch: Option<&Launch>) -> Result<JsonProcess> {
 
 /// Asks for models and effort levels. A session without a message leaves no chat behind.
 pub async fn catalog(agent: Agent, cwd: &Path, runtime_dir: &Path) -> Result<Vec<ModelInfo>> {
-    let (mut process, end) = match agent {
-        Agent::Antigravity => (antigravity(cwd, &runtime_dir.join("antigravity"))?, "session/close"),
-        Agent::Opencode => (opencode(cwd, None)?, "session/delete"),
+    let mut process = match agent {
+        Agent::Antigravity => antigravity(cwd, &runtime_dir.join("antigravity"))?,
+        Agent::Opencode => opencode(cwd, None)?,
     };
     let early = &mut Vec::new();
     hello(&mut process, early).await?;
     let session = request(&mut process, early, 2, "session/new", json!({"cwd": cwd, "mcpServers": []})).await?;
-    let _ = request(&mut process, early, 3, end, json!({"sessionId": session["sessionId"]})).await;
+    if agent == Agent::Antigravity {
+        let _ = request(&mut process, early, 3, "session/close", json!({"sessionId": session["sessionId"]})).await;
+    }
     process.shutdown().await;
+    if let (Agent::Opencode, Some(id)) = (agent, session["sessionId"].as_str()) {
+        let _ = delete_opencode(cwd, id).await;
+    }
     Ok(models(agent, &session).0)
+}
+
+/// Removes a chat of opencode. Its ACP server has no method for that (1.19), its command line does.
+async fn delete_opencode(cwd: &Path, id: &str) -> Result<()> {
+    let mut command = Command::new(program(Agent::Opencode.program()));
+    command.args(["session", "delete", id]).current_dir(cwd).stdin(Stdio::null());
+    let output = command.output().await?;
+    if output.status.success() {
+        return Ok(());
+    }
+    bail!("opencode session delete: {}", String::from_utf8_lossy(&output.stderr).trim())
 }
 
 /// Chats of a project. Those of Antigravity only as far as Konklave started them, and it has no command to remove one.
@@ -166,13 +183,12 @@ pub async fn chats(
     let early = &mut Vec::new();
     hello(&mut process, early).await?;
     let mut error = None;
-    for (id, request_id) in remove.iter().zip(10..) {
+    for id in remove {
         if agent == Agent::Antigravity {
             error = Some(human!("chat.no_removal", program = agent.name()));
             break;
         }
-        let gone = request(&mut process, early, request_id, "session/delete", json!({"sessionId": id})).await;
-        error = error.or(gone.err().map(|e| format!("{e:#}")));
+        error = error.or(delete_opencode(cwd, id).await.err().map(|e| format!("{e:#}")));
     }
     let result = request(&mut process, early, 2, "session/list", json!({"cwd": cwd})).await?;
     process.shutdown().await;
