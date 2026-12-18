@@ -203,7 +203,9 @@ which compiles for the other systems, to `target/tools/`:
 ./build.sh linux-amd64     # just one
 ```
 
-On GitHub, pushing a tag such as `0.1.0` builds all programs and publishes them as a release of that name. Programs you built yourself never update themselves.
+The version is set in `Cargo.toml` and nowhere else. `build.sh` updates `Cargo.lock` to match, commit both together.
+
+On GitHub, pushing a tag such as `0.1.0` builds all programs and publishes them as a release of that name. The tag has to match the version in `Cargo.toml`, otherwise nothing is built. Programs you built yourself never update themselves.
 
 ## License
 

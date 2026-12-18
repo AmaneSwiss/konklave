@@ -25,6 +25,10 @@ if [ $# -eq 0 ]; then
 fi
 for target in "$@"; do triple "$target" >/dev/null; done
 
+# The version is only set in Cargo.toml. After a change, this updates the entries of Konklave in Cargo.lock and leaves
+# all other packages as they are.
+cargo metadata --locked --format-version 1 >/dev/null 2>&1 || cargo update --workspace
+
 tools=$PWD/target/tools/zig-$ZIG-$ZIGBUILD
 if [ ! -x "$tools/bin/cargo-zigbuild" ]; then
   python3 -m venv "$tools"

@@ -9,7 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  # The version is set in Cargo.toml, the tag only triggers the release. Nothing is built if they differ.
+  version:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the version in Cargo.toml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(awk -F'"' '/^\[/ { here = $0 == "[workspace.package]" } here && /^version *=/ { print $2 }' Cargo.toml)
+          if [ "$version" != "$TAG" ]; then
+            echo "::error file=Cargo.toml::The tag is $TAG, but Cargo.toml says “$version”."
+            exit 1
+          fi
+
   build:
+    needs: version
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,6 +63,7 @@ jobs:
 
   # A broken updater could not repair itself. That is why it is tested on every kind of system before a release.
   update:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
