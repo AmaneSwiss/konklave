@@ -483,10 +483,31 @@ function Pane({ agent, span, focused, onFocus, openDialog }) {
   </section>`;
 }
 
+// What was sent from each field, oldest first, so that "arrow up" brings it back. Kept across reloads.
+const SENT_LIMIT = 50;
+const sent = {
+  read: (key) => { try { return JSON.parse(localStorage.getItem(`konklave.sent.${key}`)) ?? []; } catch { return []; } },
+  add: (key, text) => {
+    if (!text.trim()) return;
+    const all = [...sent.read(key).filter((entry) => entry !== text), text].slice(-SENT_LIMIT);
+    try { localStorage.setItem(`konklave.sent.${key}`, JSON.stringify(all)); } catch { /* A full store only costs the history. */ }
+  },
+};
+
+// What is typed but not sent yet, so that it survives when the window is replaced or reloaded.
+const drafts = {
+  read: (key) => { try { return localStorage.getItem(`konklave.draft.${key}`) ?? ""; } catch { return ""; } },
+  write: (key, text) => { try { text ? localStorage.setItem(`konklave.draft.${key}`, text) : localStorage.removeItem(`konklave.draft.${key}`); } catch { /* Only the draft is lost. */ } },
+};
+
 /** Field for a message to one model, or with `to` for several at once. */
 function Composer({ name, busy, bind, onSend, to }) {
-  const [text, setText] = useState(""), [images, setImages] = useState([]), [error, setError] = useState(null);
+  const key = to ? "*" : name;
+  const [text, setText] = useState(() => drafts.read(key)), [images, setImages] = useState([]), [error, setError] = useState(null);
+  useEffect(() => drafts.write(key, text), [text]);
   const field = useRef(), file = useRef();
+  // Position in the history of this field, counted from the newest entry. "draft" is what was typed before going back.
+  const past = useRef({ at: 0, draft: "" });
   // Where the browser lets the field grow by itself, app.css takes care of it.
   useEffect(() => { if (CSS.supports("field-sizing", "content")) return; const el = field.current; el.style.height = "auto"; el.style.height = `${Math.min(el.scrollHeight, 200)}px`; }, [text]);
   const ready = text.trim() || images.length > 0;
@@ -510,9 +531,25 @@ function Composer({ name, busy, bind, onSend, to }) {
     const errors = await Promise.all((to ? [{ type: "send_round", agents: to, text, images }] : each).map(send));
     const failed = errors.find(Boolean) ?? null;
     setError(failed);
-    if (!failed) { setText(""); setImages([]); }
+    if (!failed) { sent.add(key, text); past.current = { at: 0, draft: "" }; setText(""); setImages([]); }
+  };
+  // Arrow up on the first line goes back in what was sent, arrow down on the last line forward again, to the draft.
+  const recall = (e) => {
+    const el = e.target, up = e.key === "ArrowUp", now = past.current;
+    if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing || el.selectionStart !== el.selectionEnd) return false;
+    // An entry of several lines that was not touched counts as one line, or nobody would get past it.
+    const inside = up ? text.slice(0, el.selectionStart).includes("\n") : text.slice(el.selectionEnd).includes("\n");
+    if ((!up && now.at === 0) || (inside && text !== now.shown)) return false;
+    const all = sent.read(key), at = now.at + (up ? 1 : -1);
+    if (at > all.length) return false;
+    if (now.at === 0) now.draft = text;
+    now.at = at;
+    now.shown = at === 0 ? now.draft : all[all.length - at];
+    setText(now.shown);
+    return true;
   };
   const onKeyDown = (e) => {
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && recall(e)) return e.preventDefault();
     if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
     e.preventDefault();
     submit(e.ctrlKey || e.metaKey);
@@ -860,6 +897,34 @@ function Settings({ onClose }) {
 
 function App() {
   const [, tick] = useState(0);
+  // Escape closes an open menu, otherwise it takes the cursor out of a field. In a dialog the key keeps its meaning
+  // and closes the dialog.
+  useEffect(() => {
+    const leave = (e) => {
+      const el = document.activeElement;
+      if (e.key !== "Escape" || e.isComposing || document.querySelector("dialog[open]")) return;
+      const menus = document.querySelectorAll("details.menu[open]");
+      if (menus.length) return menus.forEach((menu) => menu.removeAttribute("open"));
+      if (el?.matches("textarea, input")) el.blur();
+    };
+    document.addEventListener("keydown", leave);
+    return () => document.removeEventListener("keydown", leave);
+  }, []);
+  // A menu is never taller than the room between its button and the edge of the area it lies in: the one with the
+  // columns, otherwise the window. A taller one would make that area scroll and tear the layout apart.
+  useEffect(() => {
+    const fit = (menu) => {
+      const at = menu.querySelector("summary").getBoundingClientRect();
+      const edge = menu.closest(".grid")?.getBoundingClientRect().bottom ?? innerHeight;
+      const room = menu.matches(".up") ? at.top : edge - at.bottom;
+      menu.querySelector(":scope > div").style.maxHeight = `${Math.max(room - 8, 96)}px`;
+    };
+    const opened = (e) => { if (e.target.matches?.("details.menu[open]")) fit(e.target); };
+    const resized = () => document.querySelectorAll("details.menu[open]").forEach(fit);
+    document.addEventListener("toggle", opened, true);
+    addEventListener("resize", resized);
+    return () => { document.removeEventListener("toggle", opened, true); removeEventListener("resize", resized); };
+  }, []);
   const [dialog, setDialog] = useState(null), [traffic, setTraffic] = useState(false), [focus, setFocus] = useState(null);
   const [barError, setBarError] = useState(null), [jump, setJump] = useState(null);
   // Who gets a message to several models. Without a choice of the human: everyone who is nobody's sub-agent.

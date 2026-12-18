@@ -136,6 +136,27 @@ try {
   await js(`document.querySelector(".round .plain").click()`); await pause(200);
   if (await chosen() !== "claude,qwen") problem("selection not reset");
 
+  // Arrow up brings back what was sent from a field, arrow down the draft, and Escape leaves the field.
+  const key = (name) => js(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "${name}", bubbles: true, cancelable: true }))`);
+  const typed = () => js(`document.activeElement.value`);
+  await js(`localStorage.setItem("konklave.sent.claude", JSON.stringify(["first", "second\\nline"])); document.querySelector(".pane .composer textarea").focus()`);
+  await key("ArrowUp"); await pause(100); const newest = await typed();
+  await key("ArrowUp"); await pause(100); const older = await typed();
+  await key("ArrowDown"); await pause(100); await key("ArrowDown"); await pause(100);
+  if (newest !== "second\nline" || older !== "first" || await typed() !== "") problem(`history of a field: ${JSON.stringify([newest, older, await typed()])}`);
+  await key("Escape"); await pause(100);
+  if (await js(`document.activeElement.tagName`) === "TEXTAREA") problem("Escape does not leave the field");
+  await js(`localStorage.removeItem("konklave.sent.claude")`);
+
+  // A menu taller than a low window stays within it and does not make the columns scroll.
+  await size(1440, 520);
+  await js(`document.querySelector(".pane:nth-child(1) .menu").setAttribute("open", "")`); await pause(300);
+  const torn = await js(`(() => { const grid = document.querySelector(".grid"), menu = document.querySelector(".menu[open] > div").getBoundingClientRect(); return grid.scrollHeight > grid.clientHeight + 1 || menu.bottom > innerHeight ? [grid.scrollHeight, grid.clientHeight, Math.round(menu.bottom), innerHeight].join(" ") : ""; })()`);
+  if (torn) problem(`an open menu is taller than the window and makes the columns scroll: ${torn}`);
+  await js(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`); await pause(100);
+  if (await js(`document.querySelectorAll(".menu[open]").length`) !== 0) problem("Escape does not close an open menu");
+  await size(1440, 900);
+
   const look = async (view) => {
     await pause(250);
     for (const line of new Set(await js(`(${inspect})()`))) problem(`${view}: ${line}`);
