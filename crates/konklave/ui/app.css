@@ -218,6 +218,19 @@ figcaption { font-size: 13px; color: var(--muted); margin-top: 4px; }
 .diff-head { color: var(--muted); }
 
 .pane > .error { padding: 6px 12px; border-top: 1px solid var(--line); font-size: 13px; max-height: 8em; overflow: auto; white-space: pre-wrap; }
+/* Message to several models at once. While the cursor is in its field, the columns are selected with a click. */
+.round { flex: none; margin: 0 8px 8px; background: var(--sheet); border: 1px solid var(--line); border-radius: 8px; }
+.round:focus-within { border-color: var(--strong); }
+.round .who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px 0; font-size: 13px; }
+.round .label, .round .waiting { color: var(--muted); }
+.round .waiting { margin-left: auto; }
+.round .who button, .round summary { padding: 1px 10px; }
+.round .who .plain, .round summary { background: none; border-color: transparent; color: var(--muted); font-weight: 400; }
+.round .who .plain:hover, .round summary:hover { color: var(--text); }
+.chip { border-radius: 999px; color: var(--muted); }
+.chip[aria-pressed="true"] { color: var(--who); border-color: var(--who); box-shadow: inset 0 0 0 1px var(--who); font-weight: 600; }
+.round .composer { border-top: 0; padding-top: 8px; }
+.menu.up > div { top: auto; bottom: calc(100% + 4px); right: auto; left: 0; }
 .composer { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: end; padding: 10px 12px; border-top: 1px solid var(--line); }
 .composer textarea { flex: 1 1 40%; min-width: 0; min-height: 40px; max-height: 200px; field-sizing: content; resize: none; padding: 8px 10px; }
 .composer > button { min-height: 40px; }

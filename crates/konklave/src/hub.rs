@@ -44,6 +44,13 @@ pub enum UiCommand {
         #[serde(default)]
         urgent: bool,
     },
+    /// The same message to several models at once. How they see each other is in the settings.
+    SendRound {
+        agents: Vec<String>,
+        text: String,
+        #[serde(default)]
+        images: Vec<ImageId>,
+    },
     AnswerApproval {
         agent: String,
         id: String,
@@ -561,6 +568,13 @@ impl Hub {
                     return Err(human!("image.missing", id = missing));
                 }
                 self.room.human_input(now(), &agent, &text, images, urgent)
+            }
+            UiCommand::SendRound { agents, text, images } => {
+                if let Some(missing) = images.iter().find(|id| self.images.path(id).is_none()) {
+                    return Err(human!("image.missing", id = missing));
+                }
+                let (blind, replies) = (self.settings.round_blind, self.settings.round_replies);
+                self.room.human_round(now(), &agents, &text, images, blind, replies)
             }
             UiCommand::AnswerApproval { agent, id, allow } => self.room.answer_approval(now(), &agent, &id, allow),
             UiCommand::SettleChanges { id, accept } => {
@@ -1114,6 +1128,7 @@ impl Hub {
             "lent_to": self.room.lent_to(),
             "exhausted": self.room.exhausted_chains(),
             "agents": self.room.views(),
+            "rounds": self.room.rounds(),
             "relations": self.room.relations,
             "servers": self.servers,
             "settings": self.settings,

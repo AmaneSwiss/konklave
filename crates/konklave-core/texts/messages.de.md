@@ -45,6 +45,12 @@ Neue Sitzung: {name} kennt das bisherige Gespräch nicht mehr.
 ## input.empty
 Die Nachricht ist leer.
 
+## round.nobody
+Wähle mindestens ein Modell aus.
+
+## settings.replies
+Modelle können einander höchstens {max}-mal antworten.
+
 ## approval.closing
 {name} beendet sich gerade. Die Freigabe erledigt sich damit.
 

@@ -85,6 +85,22 @@ is currently writing: {text}
 ## about.server_ready
 The MCP server “{text}” is set up. You can use it now.
 
+## about.others
+Round {round} of {of}. The others answered the question of the human like this:
+
+{text}
+
+Now reply to them: say where you agree, where you disagree and why, and what they missed. Correct your own answer if they convinced you. If you have nothing to add, say so in one sentence. Your reply goes to the human.
+
+## round.first
+[The human sends this to you and to {others} at the same time. Answer for yourself.]
+
+## round.first_blind
+[The human sends this to you and to {others} at the same time. Answer for yourself and do not wait for them: you only see their answers once everyone has finished.]
+
+## round.hidden
+{name} is answering the same question of the human as you. You see that answer once everyone has finished. Give your own answer now.
+
 ## room
 [Room: You are {me}. {lines}]
 

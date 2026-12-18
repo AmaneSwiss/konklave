@@ -22,7 +22,7 @@ const code = readFileSync(new URL("app.js", ui), "utf8");
 const literals = new Set([...code.matchAll(/["'`]([a-z_]+(?:\.[\w]+)*)["'`]/g)].map((m) => m[1]));
 // Composed keys like `status.${agent.status}`: the fixed beginning is enough.
 const prefixes = [...code.matchAll(/`([a-z_]+\.)\$\{/g)].map((m) => m[1]);
-const derived = ["mode.", "theme.", "settings.", "pane.", "open.", "images.", "add.reachable."];
+const derived = ["mode.", "theme.", "settings.", "pane.", "open.", "images.", "add.reachable.", "round.rounds."];
 for (const [, key] of code.matchAll(/\b(?:t|rich)\("([^"]+)"/g)) assert.ok(key in languages.en, `Unknown key ${key}`);
 for (const key of Object.keys(languages.en)) {
   assert.ok(literals.has(key) || [...prefixes, ...derived].some((p) => key.startsWith(p)), `Unused key ${key}`);

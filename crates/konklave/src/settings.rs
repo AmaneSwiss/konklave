@@ -1,7 +1,7 @@
 //! Settings of the human. They apply to all rooms.
 
 use konklave_adapters::system_locale;
-use konklave_core::{Access, Lang, MAX_WAKES, PromptLang, human};
+use konklave_core::{Access, Lang, MAX_REPLIES, MAX_WAKES, PromptLang, human};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -43,6 +43,10 @@ pub struct Settings {
     pub new_access: Access,
     /// Replace the program with a newer release at startup.
     pub auto_update: bool,
+    /// Models that got the same message only read each other once all of them have answered.
+    pub round_blind: bool,
+    /// How often they reply to each other afterwards.
+    pub round_replies: u8,
 }
 
 impl Default for Settings {
@@ -56,6 +60,8 @@ impl Default for Settings {
             max_wakes: MAX_WAKES,
             new_access: Access::Ask,
             auto_update: true,
+            round_blind: true,
+            round_replies: 0,
         }
     }
 }
@@ -75,9 +81,12 @@ impl Settings {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        if (1..=500).contains(&self.max_wakes) {
-            return Ok(());
+        if !(1..=500).contains(&self.max_wakes) {
+            return Err(human!("settings.wakes"));
         }
-        Err(human!("settings.wakes"))
+        if self.round_replies > MAX_REPLIES {
+            return Err(human!("settings.replies", max = MAX_REPLIES));
+        }
+        Ok(())
     }
 }

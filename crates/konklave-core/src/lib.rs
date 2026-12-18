@@ -8,6 +8,8 @@ pub mod tools;
 
 pub use model::*;
 pub use relations::{EVERYONE, Relation, Relations};
-pub use room::{AgentSpec, AgentView, Effect, MAX_DEPTH, MAX_WAKES, Pending, Room, Status};
+pub use room::{
+    AgentSpec, AgentView, Effect, MAX_DEPTH, MAX_REPLIES, MAX_WAKES, Pending, Room, RoundView, Status,
+};
 pub use text::{Lang, PromptLang};
 pub use tools::{ToolCall, Trigger};

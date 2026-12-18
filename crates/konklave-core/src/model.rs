@@ -261,6 +261,11 @@ pub enum About {
     /// Waits for an approval.
     Approval,
     Writing,
+    /// The text holds what the other members of a round answered.
+    Others {
+        round: u8,
+        of: u8,
+    },
     /// The text is the name of the MCP server.
     ServerReady,
 }

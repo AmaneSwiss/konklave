@@ -1273,3 +1273,105 @@ fn work_in_a_copy_survives_a_restart() {
     sim.restart();
     assert!(card(&sim, 1) == Some(ChangesState::Open) && sim.room.may_settle(1, true, None).is_ok());
 }
+
+impl Sim {
+    fn round(&mut self, to: &[&str], text: &str, blind: bool, replies: u8) -> Result<(), String> {
+        let to: Vec<String> = to.iter().map(|name| (*name).to_owned()).collect();
+        let sent = self.room.human_round(self.now, &to, text, vec![], blind, replies);
+        self.take();
+        sent
+    }
+
+    fn read(&mut self, caller: &str, agent: &str) -> Value {
+        let call = self.call(caller, "read_dialog", json!({"agent": agent}));
+        serde_json::from_str(&self.reply(call).unwrap().0).unwrap()
+    }
+}
+
+#[test]
+fn a_round_reaches_everyone_and_they_only_read_each_other_once_all_have_answered() {
+    let mut sim = Sim::new();
+    sim.round(&["claude", "deepseek", "claude"], "Tabs or spaces?", true, 1).unwrap();
+    let asked = sim.started("claude").unwrap();
+    assert!(
+        asked.contains("to you and to deepseek at the same time") && asked.ends_with("Tabs or spaces?"),
+        "{asked}"
+    );
+    assert!(sim.started("deepseek").is_some() && sim.started("codex").is_none());
+    assert_eq!(sim.room.rounds()[0].waiting, ["claude", "deepseek"]);
+
+    sim.event("deepseek", AgentEvent::TextDelta { text: "Spa".into() });
+    let hidden = sim.read("claude", "deepseek");
+    assert!(hidden["hidden"].as_str().unwrap().contains("once everyone has finished"), "{hidden}");
+    assert_eq!((&hidden["text_being_written"], hidden["entries"].as_array().unwrap().len()), (&Value::Null, 0));
+    let watch = sim.call("claude", "watch_agent", json!({"agent": "deepseek"}));
+    assert!(sim.reply(watch).unwrap().1, "watching would show the answer as it is written");
+    // Whoever was not asked reads as always.
+    sim.human("codex", "Look.");
+    assert_eq!(sim.read("codex", "deepseek")["text_being_written"], "Spa");
+
+    sim.answer("deepseek", "Spaces.");
+    assert!(!sim.read("claude", "deepseek").to_string().contains("Spaces."), "claude has not answered yet");
+    assert_eq!(sim.room.rounds()[0].waiting, ["claude"]);
+    sim.answer("claude", "Tabs.");
+
+    // Everyone has answered: now each one gets what the others said.
+    let (claude, deepseek) = (sim.started("claude").unwrap(), sim.started("deepseek").unwrap());
+    assert!(claude.contains("Round 2 of 2") && claude.contains("deepseek:\nSpaces.") && !claude.contains("Tabs."));
+    assert!(deepseek.contains("claude:\nTabs.") && deepseek.contains("[Konklave] Round 2 of 2"), "{deepseek}");
+    assert_eq!((sim.room.rounds()[0].no, sim.room.rounds()[0].waiting.len()), (2, 2));
+    assert!(sim.read("claude", "deepseek")["hidden"].is_string(), "the replies are hidden again");
+    sim.answer("claude", "Fine, spaces.");
+    sim.answer("deepseek", "Agreed.");
+    assert!(sim.room.rounds().is_empty() && sim.started("claude").is_none());
+    assert!(sim.read("codex", "claude").to_string().contains("Fine, spaces."));
+}
+
+#[test]
+fn an_open_round_stays_readable_and_ends_without_replies() {
+    let mut sim = Sim::new();
+    sim.round(&["claude", "deepseek"], "Hello", false, 0).unwrap();
+    assert!(!sim.started("claude").unwrap().contains("only see"));
+    sim.answer("deepseek", "Hi.");
+    assert!(sim.read("claude", "deepseek").to_string().contains("Hi."));
+    sim.answer("claude", "Hello.");
+    assert!(sim.room.rounds().is_empty() && sim.started("deepseek").is_none());
+}
+
+#[test]
+fn a_round_needs_somebody_and_two_answers_to_go_on() {
+    let mut sim = Sim::new();
+    assert!(sim.round(&[], "Hello", true, 1).unwrap_err().contains("at least one"));
+    assert!(sim.round(&["claude", "nobody"], "Hello", true, 1).is_err());
+    assert!(sim.started("claude").is_none(), "nobody is asked if one cannot be reached");
+    // One model alone is an ordinary input.
+    sim.round(&["codex"], "Hello", true, 1).unwrap();
+    assert!(sim.room.rounds().is_empty() && sim.started("codex").unwrap().ends_with("Hello"));
+    sim.answer("codex", "Hi.");
+
+    sim.round(&["claude", "deepseek"], "Hello", true, 3).unwrap();
+    sim.room.stop_agent(sim.now, "deepseek");
+    let stopped = AgentEvent::TurnFinished { status: TurnStatus::Interrupted, error: None };
+    sim.event("deepseek", stopped);
+    sim.answer("claude", "Hi.");
+    assert!(sim.room.rounds().is_empty() && sim.started("claude").is_none(), "nothing to reply to");
+    assert!(sim.read("claude", "deepseek")["hidden"].is_null());
+}
+
+#[test]
+fn a_round_survives_a_restart() {
+    let mut sim = Sim::new();
+    sim.human("deepseek", "/slow");
+    sim.round(&["claude", "deepseek"], "Hello", true, 1).unwrap();
+    sim.answer("claude", "Hi.");
+    sim.restart();
+    for name in ["claude", "codex", "deepseek"] {
+        sim.ready(name);
+    }
+    // The question was still waiting behind the turn that the restart cut off.
+    assert_eq!(sim.room.rounds()[0].waiting, ["deepseek"]);
+    assert!(sim.read("claude", "deepseek")["hidden"].is_string());
+    sim.answer("deepseek", "Hello.");
+    assert!(sim.started("claude").unwrap().contains("deepseek:\nHello."));
+    assert!(sim.started("deepseek").unwrap().contains("claude:\nHi."));
+}

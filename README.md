@@ -118,6 +118,10 @@ konklave /tmp --agent a=sim --agent b=sim
   you have to approve it.
 - **Several at once:** a lead agent can give its sub-agents copies of the project of their own (Git worktrees that
   include uncommitted changes). Their results appear as a diff with “Apply” and “Discard”.
+- **A message to several models:** the field at the bottom writes to all selected models at once, by default to every
+  model that is nobody's sub-agent. The names above the field select or deselect a model.
+  Under “Options” you decide whether the models see each other's answers only when all have finished, and whether
+  they then reply to each other for up to three rounds.
 - **Images** can be pasted or dropped. The models show each other images, including views from Blender.
 - **Languages:** the interface is available in German, English and Chinese. For every model you also set the language
   in which it is addressed and the one in which it answers other models. That way Claude can give Qwen a task in

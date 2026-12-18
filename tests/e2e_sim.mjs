@@ -57,6 +57,21 @@ const tests = {
     await k.until("denied", () => k.entries("b", "message").some((m) => m.text.startsWith("Denied")));
     assert.match(await k.send({ type: "answer_approval", agent: "b", id: open.id, allow: true }), /no longer open/);
   },
+  async "One message goes to several models, and they reply to each other"(k) {
+    const settings = k.state().settings;
+    assert.deepEqual([settings.round_blind, settings.round_replies], [true, 0]);
+    assert.match(await k.send({ type: "send_round", agents: [], text: "Hello" }), /at least one/);
+    assert.match(await k.send({ type: "set_settings", settings: { ...settings, round_replies: 9 } }), /3 times at most/);
+    assert.equal(await k.send({ type: "set_settings", settings: { ...settings, round_replies: 1 } }), null);
+    assert.equal(await k.send({ type: "send_round", agents: ["a", "c"], text: "Tabs or spaces?" }), null);
+    const others = (name) => k.entries(name, "input").find((i) => i.about?.type === "others");
+    await k.until("both get what the other one answered", () => others("a") && others("c"));
+    assert.deepEqual([others("a").from.type, others("a").about.round, others("a").about.of], ["hub", 2, 2]);
+    assert.match(others("a").text, /^c:\n/);
+    await k.until("the round is over", () => k.state().rounds.length === 0);
+    assert.equal(k.entries("b", "input").some((i) => i.text === "Tabs or spaces?"), false, "b was not selected");
+    assert.equal(await k.send({ type: "set_settings", settings }), null);
+  },
   async "Only one has the right to write"(k) {
     const said = async (agent) => {
       const count = k.entries(agent, "message").length;

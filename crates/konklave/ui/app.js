@@ -189,7 +189,7 @@ const accessOptions = () => ACCESS.map((value) => html`<option value=${value}>${
 
 /** What a message is. `about` is more precise if the hub wrote it. */
 function kindOf({ purpose, request, about, text, injected }) {
-  const kind = about ? t(`about.${about.type}`, { id: about.id, text })
+  const kind = about ? t(`about.${about.type}`, { ...about, text })
     : request ? t("kind.numbered", { kind: t(`kind.${purpose}`), id: request }) : t(`kind.${purpose}`);
   return injected ? t("kind.injected", { kind }) : kind;
 }
@@ -303,10 +303,10 @@ const sourceOf = (agent) => agent.provider?.base_url ?? agent.harness;
 const modelIn = (source, id) => (store.catalogs[source] ?? []).find((m) => m.id === id || m.resolves_to === id);
 const modelName = (source, id) => modelIn(source, id)?.name ?? (id.split("/").slice(1).join("/") || id);
 
-/** Two select fields. `actual` is what the provider makes of the choice, and is missing for new agents. */
 // Some providers name hundreds of models in no order at all. Like this, “4.9” also comes before “4.10”.
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
 
+/** Two select fields. `actual` is what the provider makes of the choice, and is missing for new agents. */
 function ModelChoice({ source, choice, actual, pending, onChange }) {
   const models = [...store.catalogs[source] ?? []].sort((a, b) => byName(a.name, b.name));
   const current = modelIn(source, choice.model ?? actual?.model);
@@ -483,7 +483,8 @@ function Pane({ agent, span, focused, onFocus, openDialog }) {
   </section>`;
 }
 
-function Composer({ name, busy, bind, onSend }) {
+/** Field for a message to one model, or with `to` for several at once. */
+function Composer({ name, busy, bind, onSend, to }) {
   const [text, setText] = useState(""), [images, setImages] = useState([]), [error, setError] = useState(null);
   const field = useRef(), file = useRef();
   // Where the browser lets the field grow by itself, app.css takes care of it.
@@ -501,11 +502,12 @@ function Composer({ name, busy, bind, onSend }) {
     const agents = store.state.agents.map((a) => a.name);
     const [, at, rest] = text.match(/^@(\S+)\s+([\s\S]+)$/) ?? [];
     const everyone = ["alle", "all", "全体"].includes(at);
-    if (at && !everyone && !agents.includes(at)) return setError(t("send.unknown", { name: at }));
-    const to = everyone ? agents : [at ?? name];
+    if (!to && at && !everyone && !agents.includes(at)) return setError(t("send.unknown", { name: at }));
     if (!ready) return;
-    onSend();
-    const errors = await Promise.all(to.map((agent) => send({ type: "send", agent, text: rest ?? text, images, urgent })));
+    if (to && !to.length) return setError(t("round.none"));
+    const each = (everyone ? agents : [at ?? name]).map((agent) => ({ type: "send", agent, text: rest ?? text, images, urgent }));
+    onSend?.();
+    const errors = await Promise.all((to ? [{ type: "send_round", agents: to, text, images }] : each).map(send));
     const failed = errors.find(Boolean) ?? null;
     setError(failed);
     if (!failed) { setText(""); setImages([]); }
@@ -521,12 +523,43 @@ function Composer({ name, busy, bind, onSend }) {
       <button type="button" aria-label=${t("image.remove")} onClick=${() => setImages(images.filter((i) => i !== id))}>✕</button></li>`)}</ul>`}
     <button type="button" class="attach" title=${t("image.attach")} onClick=${() => file.current.click()}>${t("image")}</button>
     <input type="file" ref=${file} hidden multiple accept="image/png,image/jpeg,image/webp,image/gif" onChange=${(e) => { bind.add([...e.target.files]); e.target.value = ""; }} />
-    <textarea ref=${field} rows="1" value=${text} aria-label=${t("send.to", { name })} placeholder=${t("send.to", { name })}
+    <textarea ref=${field} rows="1" value=${text} aria-label=${to ? t("round") : t("send.to", { name })} placeholder=${to ? t("round.placeholder") : t("send.to", { name })}
       onInput=${(e) => setText(e.target.value)} onKeyDown=${onKeyDown} onPaste=${onPaste}></textarea>
     <button class="primary" disabled=${!ready}>${t(busy ? "send.queue" : "send.send")}</button>
     ${busy && ready && html`<small>${t("send.urgent")}</small>`}
     ${error && html`<small class="error" role="alert">${error}</small>`}
   </form>`;
+}
+
+/**
+ * Field at the bottom for a message to several models at once. The names above it select who gets it.
+ */
+function Round({ chosen, changed, onToggle, onReset }) {
+  const { agents, settings, rounds } = store.state;
+  const bind = useRef({}).current;
+  const save = (change) => send({ type: "set_settings", settings: { ...settings, ...change } });
+  const open = rounds.findLast((r) => r.waiting.length);
+  const waiting = open && t(open.of > 1 ? "round.waiting" : "round.waiting_once", { ...open, names: open.waiting.join(", ") });
+  return html`<section class="round" aria-label=${t("round")}>
+    <div class="who">
+      <details class="menu up">
+        <summary>${t("round.options")}</summary>
+        <div>
+          <label class="check"><input type="checkbox" checked=${settings.round_blind} onChange=${(e) => save({ round_blind: e.target.checked })} />
+            <span>${t("round.blind")}<small>${t("round.blind_hint")}</small></span></label>
+          <label>${t("round.replies")} <select value=${settings.round_replies} onChange=${(e) => save({ round_replies: Number(e.target.value) })}>
+            <option value="0">${t("round.replies.none")}</option>
+            ${[1, 2, 3].map((count) => html`<option value=${count}>${counted("round.rounds", count)}</option>`)}</select>
+            <small>${t("round.replies_hint")}</small></label>
+        </div>
+      </details>
+      <span class="label">${t("round.label")}</span>
+      ${agents.map((a) => html`<button type="button" class="chip" key=${a.name} aria-pressed=${chosen.includes(a.name)} style=${{ "--who": hue(a.name) }} onClick=${() => onToggle(a.name)}>${a.name}</button>`)}
+      ${changed && html`<button type="button" class="plain" title=${t("round.mains_hint")} onClick=${onReset}>${t("round.mains")}</button>`}
+      ${waiting && html`<span class="waiting" role="status">${waiting}</span>`}
+    </div>
+    <${Composer} bind=${bind} to=${chosen} />
+  </section>`;
 }
 
 // ---- Dialogs -----------------------------------------------------------------------------------
@@ -829,6 +862,8 @@ function App() {
   const [, tick] = useState(0);
   const [dialog, setDialog] = useState(null), [traffic, setTraffic] = useState(false), [focus, setFocus] = useState(null);
   const [barError, setBarError] = useState(null), [jump, setJump] = useState(null);
+  // Who gets a message to several models. Without a choice of the human: everyone who is nobody's sub-agent.
+  const [picked, setPicked] = useState(null);
   const [width, setWidth] = useState(innerWidth), area = useRef(), menu = useRef();
   redraw = () => tick((n) => n + 1);
   useEffect(() => {
@@ -849,6 +884,9 @@ function App() {
     if (failed) field.value = writer ?? "";
     setBarError(failed);
   };
+  const mains = agents.filter((a) => a.status !== "down" && !Object.values(a.relations).includes("lead")).map((a) => a.name);
+  const chosen = agents.map((a) => a.name).filter((name) => (picked ?? mains).includes(name));
+  const toggle = (name) => setPicked(chosen.includes(name) ? chosen.filter((n) => n !== name) : [...chosen, name]);
   const goTo = (record) => { if (focus && focus !== record.agent) setFocus(null); setJump(record); };
   const shown = agents.some((a) => a.name === focus) ? agents.filter((a) => a.name === focus) : agents;
   const grid = layout(shown.length, width);
@@ -893,6 +931,7 @@ function App() {
       </main>
       ${traffic && html`<${Traffic} onClose=${() => setTraffic(false)} onJump=${goTo} />`}
     </div>
+    ${agents.length > 1 && html`<${Round} chosen=${chosen} changed=${picked !== null} onToggle=${toggle} onReset=${() => setPicked(null)} />`}
     ${dialog === "roles" && html`<${Roles} onClose=${closed("roles")} />`}
     ${dialog === "add" && html`<${AddAgent} onClose=${closed("add")} />`}
     ${dialog === "servers" && html`<${Servers} onClose=${closed("servers")} />`}

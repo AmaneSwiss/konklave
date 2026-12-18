@@ -34,11 +34,11 @@ function inspect() {
   const measure = document.createElement("canvas").getContext("2d");
   const width = (el, text) => { measure.font = getComputedStyle(el).font; return measure.measureText(text).width; };
   const inner = (el) => { const s = getComputedStyle(el); return el.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight); };
-  // Truncation is intended here: names, paths and tool calls of any length.
+  // Truncation is intended here: names, paths and tool calls of any length. A menu hangs out of its button by design.
   const free = ".project, .title .name, .tool summary, .tool summary *, pre, pre *, code, .what, .message *";
   for (const el of root.querySelectorAll("*")) {
     if (!shown(el) || el.matches(free)) continue;
-    if (el.clientWidth && el.scrollWidth > el.clientWidth + 1 && !["SELECT", "OPTION", "TEXTAREA", "INPUT"].includes(el.tagName)) found.push(`overflows: ${name(el)} ${el.scrollWidth}>${el.clientWidth}`);
+    if (el.clientWidth && !el.matches("details.menu") && el.scrollWidth > el.clientWidth + 1 && !["SELECT", "OPTION", "TEXTAREA", "INPUT"].includes(el.tagName)) found.push(`overflows: ${name(el)} ${el.scrollWidth}>${el.clientWidth}`);
     // The arrow of a select field needs about 20 pixels.
     if (el.tagName === "SELECT" && width(el, el.selectedOptions[0]?.text ?? "") > inner(el) - 18) found.push(`choice cut off: ${name(el)}`);
     if (el.placeholder && !el.value && width(el, el.placeholder) > inner(el) + 1) found.push(`placeholder cut off: ${name(el)}`);
@@ -118,6 +118,8 @@ try {
   const js = async (code) => (await cdp("Runtime.evaluate", { expression: code, awaitPromise: true, returnByValue: true })).result?.value;
   await cdp("Runtime.enable");
   await cdp("Page.enable");
+  // Without this a hidden window sends no focus events.
+  await cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
   const size = async (width, height) => { await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }); await pause(250); };
   await size(1440, 900);
   await cdp("Page.navigate", { url: k.url.href });
@@ -125,6 +127,14 @@ try {
   // The program names "Thinker" first. The first and the last entry are not models.
   const models = await js(`[...document.querySelector("select.model").options].slice(1, -1).map((o) => o.text).join()`);
   if (models !== "Quick,Thinker") problem(`models not in alphabetical order: ${models}`);
+
+  // The field at the bottom: whoever is nobody's sub-agent is selected, and the names above the field change that.
+  const chosen = () => js(`[...document.querySelectorAll(".round .chip[aria-pressed=true]")].map((b) => b.textContent).join()`);
+  if (await chosen() !== "claude,qwen") problem(`selected at first: ${await chosen()}`);
+  await js(`document.querySelector(".round .chip[aria-pressed=false]").click()`); await pause(200);
+  if (await chosen() !== "claude,codex,qwen") problem(`a click on a name does not select it: ${await chosen()}`);
+  await js(`document.querySelector(".round .plain").click()`); await pause(200);
+  if (await chosen() !== "claude,qwen") problem("selection not reset");
 
   const look = async (view) => {
     await pause(250);
@@ -144,6 +154,8 @@ try {
       const view = (what) => `${language}-${width}-${what}`;
       await size(width, height);
       await look(view("room"));
+      await js(`document.querySelector(".round textarea").focus(); document.querySelector(".round .menu").setAttribute("open", "")`); await look(view("round"));
+      await close(); await js(`document.activeElement.blur()`);
       await room(TRAFFIC);
       await look(view("room-log"));
       await room(TRAFFIC);

@@ -45,6 +45,12 @@ New session: {name} no longer knows the previous conversation.
 ## input.empty
 The message is empty.
 
+## round.nobody
+Select at least one model.
+
+## settings.replies
+Models can reply to each other {max} times at most.
+
 ## approval.closing
 {name} is shutting down. The approval is no longer needed.
 

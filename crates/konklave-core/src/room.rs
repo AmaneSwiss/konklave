@@ -26,6 +26,10 @@ const MAX_WAIT_S: u64 = 600;
 const DEFAULT_READ_LIMIT: usize = 30;
 const TOOL_OUTPUT_LIMIT: usize = 4_000;
 const EXCERPT_LIMIT: usize = 600;
+/// Of an answer that goes to the other members of a round. The rest is in the dialog.
+const ROUND_ANSWER_LIMIT: usize = 6_000;
+/// How often the members of a round may reply to each other.
+pub const MAX_REPLIES: u8 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -165,6 +169,9 @@ struct Delivery {
     request: Option<RequestId>,
     /// Already in the history, because the injection came too late.
     recorded: Option<Seq>,
+    /// The human sent it to several models at once.
+    #[serde(default)]
+    round: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -182,6 +189,33 @@ struct Turn {
     open: HashMap<String, Seq>,
     #[serde(skip)]
     approvals: HashSet<String>,
+    #[serde(default)]
+    round: Option<u64>,
+}
+
+/// One message of the human to several models at once, and their replies to each other afterwards.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Round {
+    members: Vec<String>,
+    /// The members only read each other once all of them have answered.
+    blind: bool,
+    /// Which round this is, and how many there are at most.
+    no: u8,
+    of: u8,
+    /// Entries after this one belong to the round.
+    since: Seq,
+    chain: u64,
+    answers: BTreeMap<String, String>,
+}
+
+/// A round that is not over yet, for the window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RoundView {
+    pub no: u8,
+    pub of: u8,
+    pub blind: bool,
+    /// Who has not answered yet.
+    pub waiting: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -342,6 +376,8 @@ pub struct Room {
     writer: Option<String>,
     /// Who last had a turn with write permission.
     last_writer: Option<String>,
+    rounds: BTreeMap<u64, Round>,
+    next_round: u64,
     now: Millis,
     effects: Vec<Effect>,
 }
@@ -609,6 +645,7 @@ impl Room {
             depth,
             request: None,
             recorded: None,
+            round: None,
         };
         self.enqueue(to, delivery, false);
     }
@@ -750,34 +787,172 @@ impl Room {
         if text.trim().is_empty() && images.is_empty() {
             return Err(human!("input.empty"));
         }
-        let agent = self.agents.get_mut(to).ok_or_else(|| human!("agent.unknown", name = to))?;
+        self.reachable(to)?;
+        let chain = self.new_chain();
+        self.deliver_human(to, text, images, chain, None, urgent);
+        self.pump();
+        Ok(())
+    }
+
+    /// Input of the human to several models at once. With `blind`, they only read each other once all of them
+    /// have answered. Afterwards they reply to each other up to `replies` times.
+    pub fn human_round(
+        &mut self,
+        now: Millis,
+        to: &[String],
+        text: &str,
+        images: Vec<ImageId>,
+        blind: bool,
+        replies: u8,
+    ) -> Result<(), String> {
+        self.now = now;
+        let mut members: Vec<String> = Vec::new();
+        for name in to {
+            if !members.contains(name) {
+                members.push(name.clone());
+            }
+        }
+        if text.trim().is_empty() && images.is_empty() {
+            return Err(human!("input.empty"));
+        }
+        if members.is_empty() {
+            return Err(human!("round.nobody"));
+        }
+        for name in &members {
+            self.reachable(name)?;
+        }
+        if let [only] = members.as_slice() {
+            return self.human_input(now, only, text, images, false);
+        }
+        let chain = self.new_chain();
+        self.next_round += 1;
+        let round = Round {
+            members: members.clone(),
+            blind,
+            no: 1,
+            of: 1 + replies.min(MAX_REPLIES),
+            since: self.next_seq,
+            chain,
+            answers: BTreeMap::new(),
+        };
+        self.rounds.insert(self.next_round, round);
+        for name in &members {
+            self.deliver_human(name, text, images.clone(), chain, Some(self.next_round), false);
+        }
+        self.effects.push(Effect::StateChanged);
+        self.pump();
+        Ok(())
+    }
+
+    /// Rounds that are not over yet.
+    pub fn rounds(&self) -> Vec<RoundView> {
+        let view = |(id, round): (&u64, &Round)| RoundView {
+            no: round.no,
+            of: round.of,
+            blind: round.blind,
+            waiting: round.members.iter().filter(|name| self.in_round(*id, name)).cloned().collect(),
+        };
+        self.rounds.iter().map(view).collect()
+    }
+
+    fn reachable(&self, to: &str) -> Result<(), String> {
+        let agent = self.agents.get(to).ok_or_else(|| human!("agent.unknown", name = to))?;
         if agent.down {
             return Err(human!("agent.down", name = to));
         }
         if agent.leaving {
             return Err(human!("agent.leaving", name = to));
         }
-        agent.paused = false;
-        self.next_chain += 1;
-        let chain = self.next_chain;
-        self.chains.insert(chain, Chain::default());
-        self.enqueue(
-            to,
-            Delivery {
-                from: Sender::Human,
-                purpose: Purpose::Message,
-                text: text.to_owned(),
-                about: None,
-                images,
-                chain,
-                depth: 0,
-                request: None,
-                recorded: None,
-            },
-            urgent,
-        );
-        self.pump();
         Ok(())
+    }
+
+    fn new_chain(&mut self) -> u64 {
+        self.next_chain += 1;
+        self.chains.insert(self.next_chain, Chain::default());
+        self.next_chain
+    }
+
+    /// Lifts a pause of the agent, because the human wants something from it.
+    fn deliver_human(
+        &mut self,
+        to: &str,
+        text: &str,
+        images: Vec<ImageId>,
+        chain: u64,
+        round: Option<u64>,
+        urgent: bool,
+    ) {
+        if let Some(agent) = self.agents.get_mut(to) {
+            agent.paused = false;
+        }
+        let delivery = Delivery {
+            from: Sender::Human,
+            purpose: Purpose::Message,
+            text: text.to_owned(),
+            about: None,
+            images,
+            chain,
+            depth: 0,
+            request: None,
+            recorded: None,
+            round,
+        };
+        self.enqueue(to, delivery, urgent);
+    }
+
+    /// Whether `name` still owes its answer in this round.
+    fn in_round(&self, id: u64, name: &str) -> bool {
+        self.agents.get(name).is_some_and(|agent| {
+            agent.turn.as_ref().is_some_and(|turn| turn.round == Some(id))
+                || agent.queue.iter().any(|delivery| delivery.round == Some(id))
+        })
+    }
+
+    /// The entry after which `caller` may not read `other` yet, because both still answer the same question.
+    fn hidden_since(&self, caller: &str, other: &str) -> Option<Seq> {
+        let both = |round: &&Round| [caller, other].iter().all(|name| round.members.iter().any(|m| m == name));
+        self.rounds.values().filter(|round| round.blind).filter(both).map(|round| round.since).min()
+    }
+
+    /// Ends the rounds in which everybody has answered, and lets the members reply to each other.
+    fn advance_rounds(&mut self) {
+        let over = |(id, round): (&u64, &Round)| !round.members.iter().any(|name| self.in_round(*id, name));
+        let over: Vec<u64> = self.rounds.iter().filter(|round| over(*round)).map(|(id, _)| *id).collect();
+        for id in over {
+            let Some(round) = self.rounds.remove(&id) else { continue };
+            self.effects.push(Effect::StateChanged);
+            let able = |name: &&String| {
+                round.answers.contains_key(*name) && self.agents.get(*name).is_some_and(|a| !a.down && !a.leaving)
+            };
+            let members: Vec<String> = round.members.iter().filter(able).cloned().collect();
+            if round.no >= round.of || members.len() < 2 {
+                continue;
+            }
+            self.next_round += 1;
+            for name in &members {
+                let others = members.iter().filter(|other| *other != name);
+                let answer = |other: &String| {
+                    let text = round.answers.get(other).map(String::as_str).unwrap_or_default();
+                    format!("{other}:\n{}", shorten(text, ROUND_ANSWER_LIMIT))
+                };
+                let delivery = Delivery {
+                    from: Sender::Hub,
+                    purpose: Purpose::Event,
+                    text: others.map(answer).collect::<Vec<_>>().join("\n\n"),
+                    about: Some(About::Others { round: round.no + 1, of: round.of }),
+                    images: Vec::new(),
+                    chain: round.chain,
+                    depth: 1,
+                    request: None,
+                    recorded: None,
+                    round: Some(self.next_round),
+                };
+                self.enqueue(name, delivery, false);
+            }
+            let next =
+                Round { members, no: round.no + 1, since: self.next_seq, answers: BTreeMap::new(), ..round };
+            self.rounds.insert(self.next_round, next);
+        }
     }
 
     pub fn answer_approval(&mut self, now: Millis, name: &str, id: &str, allow: bool) -> Result<(), String> {
@@ -1087,9 +1262,11 @@ impl Room {
             }
             ToolCall::ReadDialog { agent, after_seq, limit, include_tool_output } => {
                 self.readable(caller, &agent)?;
-                let text =
-                    self.dialog(&agent, after_seq, limit.unwrap_or(DEFAULT_READ_LIMIT), include_tool_output);
-                let newest = self.newest(&agent);
+                let hidden = self.hidden_since(caller, &agent);
+                let limit = limit.unwrap_or(DEFAULT_READ_LIMIT);
+                let text = self.dialog(caller, &agent, after_seq, limit, include_tool_output, hidden);
+                // The hidden part is news once the round is over.
+                let newest = hidden.map_or(self.newest(&agent), |since| self.newest(&agent).min(since));
                 if let Some(me) = self.agents.get_mut(caller) {
                     me.seen.insert(agent, newest);
                 }
@@ -1097,6 +1274,9 @@ impl Room {
             }
             ToolCall::WatchAgent { agent, contains, max_seconds } => {
                 self.readable(caller, &agent)?;
+                if self.hidden_since(caller, &agent).is_some() {
+                    return Err(prompt!(lang, "round.hidden", name = agent));
+                }
                 let watch = Watch {
                     call,
                     watcher: caller.to_owned(),
@@ -1427,6 +1607,7 @@ impl Room {
             depth: depth + 1,
             request,
             recorded: None,
+            round: None,
         })
     }
 
@@ -1472,6 +1653,7 @@ impl Room {
         if self.halted {
             return;
         }
+        self.advance_rounds();
         for name in self.order.clone() {
             let another_writes = self.another_writes(&name);
             let Some(agent) = self.agents.get_mut(&name) else { continue };
@@ -1529,6 +1711,17 @@ impl Room {
         let slash = batch[0].from == Sender::Human && batch[0].text.starts_with('/');
         let tree = batch[0].request.and_then(|id| self.requests.get(&id)?.tree.clone());
         let brief = if slash { None } else { self.brief(name, write, tree.is_some()) };
+        let round = batch.iter().find_map(|d| d.round);
+        // The first round is the text of the human itself. The model should know who else got it.
+        let together = round.and_then(|id| self.rounds.get(&id)).filter(|r| r.no == 1 && !slash).map(|r| {
+            let others: Vec<_> = r.members.iter().filter(|m| *m != name).cloned().collect();
+            let others = others.join(", ");
+            if r.blind {
+                prompt!(lang, "round.first_blind", others = others)
+            } else {
+                prompt!(lang, "round.first", others = others)
+            }
+        });
         let Some(agent) = self.agents.get_mut(name) else { return };
         agent.turn_no += 1;
         // A refusal can still arrive shortly after the end of the turn.
@@ -1550,6 +1743,7 @@ impl Room {
             tokens: Tokens::default(),
             open: HashMap::new(),
             approvals: HashSet::new(),
+            round,
         });
         if let Some(request) = batch[0].request.and_then(|id| self.requests.get_mut(&id)) {
             request.state = RequestState::Running;
@@ -1558,6 +1752,7 @@ impl Room {
         if back {
             parts.push(prompt!(lang, "room.human"));
         }
+        parts.extend(together);
         if let Some(tree) = &tree {
             parts.push(prompt!(lang, "tree.yours", path = tree.display()));
         }
@@ -1591,6 +1786,7 @@ impl Room {
                 tokens: Tokens::default(),
                 open: HashMap::new(),
                 approvals: HashSet::new(),
+                round: None,
             });
             self.effects.push(Effect::StateChanged);
         }
@@ -1612,6 +1808,12 @@ impl Room {
             });
         }
         self.record(name, Entry::TurnEnded { status, error: error.clone(), tokens: turn.tokens });
+        let round = turn.round.and_then(|id| self.rounds.get_mut(&id));
+        // What the others may not read yet does not reach them as an excerpt either.
+        let blind = round.as_ref().is_some_and(|round| round.blind);
+        if let Some(round) = round.filter(|_| status == TurnStatus::Completed) {
+            round.answers.insert(name.to_owned(), turn.answer.clone());
+        }
         for id in &turn.approvals {
             if let Some((call, _)) = self.proposals.remove(id) {
                 self.reply(call, prompt!(lang, "turn.over"));
@@ -1653,7 +1855,8 @@ impl Room {
         let client = finished.and_then(|id| self.requests.get(&id)).map(|r| r.from.clone());
         let (event, about, text) = match status {
             TurnStatus::Completed => {
-                (Trigger::TurnFinished, About::Finished, shorten(&turn.answer, EXCERPT_LIMIT))
+                let excerpt = if blind { String::new() } else { shorten(&turn.answer, EXCERPT_LIMIT) };
+                (Trigger::TurnFinished, About::Finished, excerpt)
             }
             _ => (Trigger::TurnFailed, About::Unfinished, error.unwrap_or_default()),
         };
@@ -1698,6 +1901,7 @@ impl Room {
             depth: request.depth,
             request: None,
             recorded: None,
+            round: None,
         };
         let to = request.from.clone();
         self.enqueue(&to, delivery, false);
@@ -1748,6 +1952,7 @@ impl Room {
                 depth: (depth + 1).min(MAX_DEPTH),
                 request: None,
                 recorded: None,
+                round: None,
             };
             self.enqueue(&to, delivery, false);
         }
@@ -1836,8 +2041,18 @@ impl Room {
         json!({"you": me, "others": others}).to_string()
     }
 
-    fn dialog(&self, agent: &str, after: Seq, limit: usize, with_output: bool) -> String {
-        let all: Vec<&Record> = self.records.iter().filter(|r| r.agent == agent && r.seq > after).collect();
+    /// `hidden`: entries after this one belong to a round in which `caller` has not seen the others yet.
+    fn dialog(
+        &self,
+        caller: &str,
+        agent: &str,
+        after: Seq,
+        limit: usize,
+        with_output: bool,
+        hidden: Option<Seq>,
+    ) -> String {
+        let shown = |r: &&Record| r.agent == agent && r.seq > after && hidden.is_none_or(|since| r.seq <= since);
+        let all: Vec<&Record> = self.records.iter().filter(shown).collect();
         let skipped = all.len().saturating_sub(limit);
         let entries: Vec<Value> = all[skipped..]
             .iter()
@@ -1851,14 +2066,17 @@ impl Room {
             })
             .collect();
         let live = self.agents.get(agent).filter(|a| a.turn.is_some()).map(|a| a.live.as_str());
-        json!({
+        let mut dialog = json!({
             "agent": agent,
             "older_entries_skipped": skipped,
             "entries": entries,
             "turn_running": live.is_some(),
-            "text_being_written": live,
-        })
-        .to_string()
+            "text_being_written": live.filter(|_| hidden.is_none()),
+        });
+        if hidden.is_some() {
+            dialog["hidden"] = json!(prompt!(self.prompt_language(caller), "round.hidden", name = agent));
+        }
+        dialog.to_string()
     }
 
     /// Situation report for the start of a turn. `None` if there is nothing new.
@@ -2021,6 +2239,7 @@ fn compose(d: &Delivery, lang: PromptLang, reply: Lang) -> String {
         Some(About::Approval) => prompt!(lang, "about.approval"),
         Some(About::Writing) => prompt!(lang, "about.writing", text = d.text),
         Some(About::ServerReady) => prompt!(lang, "about.server_ready", text = d.text),
+        Some(About::Others { round, of }) => prompt!(lang, "about.others", round = round, of = of, text = d.text),
     };
     if d.from != Sender::Human {
         // A model should not be able to fake the end of its message itself.

@@ -19,6 +19,8 @@ pub struct Pending {
     /// Turns that were running. They are not repeated, because half of their work may already be done.
     turns: BTreeMap<String, Turn>,
     subscriptions: Vec<Subscription>,
+    rounds: BTreeMap<u64, Round>,
+    next_round: u64,
 }
 
 impl Room {
@@ -34,6 +36,7 @@ impl Room {
         let chains = queues.values().flatten().map(|d| d.chain);
         let chains = chains.chain(turns.values().map(|t| t.chain)).chain(requests.values().map(|r| r.chain));
         let chains = chains.chain(self.subscriptions.iter().map(|s| s.chain));
+        let chains = chains.chain(self.rounds.values().map(|r| r.chain));
         Pending {
             next_request: self.next_request,
             next_chain: self.next_chain,
@@ -44,6 +47,8 @@ impl Room {
             queues,
             turns,
             subscriptions: self.subscriptions.clone(),
+            rounds: self.rounds.clone(),
+            next_round: self.next_round,
         }
     }
 
@@ -58,6 +63,7 @@ impl Room {
         self.chains = pending.chains.into_iter().collect();
         self.requests = pending.requests;
         self.subscriptions = pending.subscriptions;
+        (self.rounds, self.next_round) = (pending.rounds, pending.next_round);
         self.subscriptions.retain(|s| [&s.by, &s.target].iter().all(|n| self.agents.contains_key(*n)));
         for (name, agent) in &mut self.agents {
             agent.paused = pending.paused.contains(name);

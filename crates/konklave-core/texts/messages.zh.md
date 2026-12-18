@@ -44,6 +44,12 @@ Konklave 向用户显示的文本，不含界面的固定文本（`ui/lang/`）�
 ## input.empty
 消息为空。
 
+## round.nobody
+请至少选择一个模型。
+
+## settings.replies
+模型之间最多可以相互回应 {max} 次。
+
 ## approval.closing
 {name} 正在关闭，无需再批准。
 
