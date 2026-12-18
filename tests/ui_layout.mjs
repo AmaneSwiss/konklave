@@ -122,6 +122,9 @@ try {
   await size(1440, 900);
   await cdp("Page.navigate", { url: k.url.href });
   await pause(1200);
+  // The program names "Thinker" first. The first and the last entry are not models.
+  const models = await js(`[...document.querySelector("select.model").options].slice(1, -1).map((o) => o.text).join()`);
+  if (models !== "Quick,Thinker") problem(`models not in alphabetical order: ${models}`);
 
   const look = async (view) => {
     await pause(250);

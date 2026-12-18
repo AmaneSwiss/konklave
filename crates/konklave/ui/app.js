@@ -304,8 +304,11 @@ const modelIn = (source, id) => (store.catalogs[source] ?? []).find((m) => m.id 
 const modelName = (source, id) => modelIn(source, id)?.name ?? (id.split("/").slice(1).join("/") || id);
 
 /** Two select fields. `actual` is what the provider makes of the choice, and is missing for new agents. */
+// Some providers name hundreds of models in no order at all. Like this, “4.9” also comes before “4.10”.
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+
 function ModelChoice({ source, choice, actual, pending, onChange }) {
-  const models = store.catalogs[source] ?? [];
+  const models = [...store.catalogs[source] ?? []].sort((a, b) => byName(a.name, b.name));
   const current = modelIn(source, choice.model ?? actual?.model);
   const efforts = current?.efforts ?? [];
   const pickModel = (e) => {
@@ -317,7 +320,7 @@ function ModelChoice({ source, choice, actual, pending, onChange }) {
     onChange({ model, effort: fits ? choice.effort : null });
   };
   const option = (m) => html`<option value=${m.id} title=${m.description}>${m.name}</option>`;
-  const groups = [...new Set(models.map((m) => m.description))];
+  const groups = [...new Set(models.map((m) => m.description))].sort(byName);
   const grouped = source === "abacus" && groups.length > 1;
   const standard = !choice.model && actual?.model ? t("model.standard", { name: modelName(source, actual.model) }) : t("model.provider_standard");
   return html`<div class="choice">
