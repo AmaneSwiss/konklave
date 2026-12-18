@@ -161,6 +161,8 @@ pub enum UiCommand {
     },
     /// Asks every open window to move to the middle of its screen.
     CenterWindow,
+    /// Asks every open window to close, because a new one takes its place.
+    CloseWindows,
     /// Asks all programs whether somebody is signed in. The results arrive as `account` events.
     CheckAccounts,
     /// Starts the sign-in of a program, in the browser of the human.
@@ -734,6 +736,10 @@ impl Hub {
             }
             UiCommand::CenterWindow => {
                 self.publish(json!({"type": "center"}));
+                Ok(())
+            }
+            UiCommand::CloseWindows => {
+                self.publish(json!({"type": "close"}));
                 Ok(())
             }
             UiCommand::CheckAccounts => {

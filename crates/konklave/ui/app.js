@@ -70,6 +70,8 @@ function receive(message) {
     case "state": setState(message.state); break;
     case "templates": store.templates = message.templates; break;
     case "center": center(); break;
+    // A new window takes the place of this one. A tab of an ordinary browser may not close itself and stays.
+    case "close": window.close(); break;
     case "diff": store.diff = message; break;
     case "record": addRecord(message.record); break;
     case "delta": store.live[message.agent] = (store.live[message.agent] ?? "") + message.text; break;

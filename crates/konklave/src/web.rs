@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
@@ -129,12 +129,42 @@ fn quit_soon(app: &App) {
     });
 }
 
-/// Opens the window anew, with a new one-time code. `center`: in the middle of the screen, wherever it was last.
+/// How long a window may take to appear and connect. Until then nobody gets another one.
+const WINDOW_COMES: Duration = Duration::from_secs(5);
+
+/// Since when a window is on its way. `None`: it has connected.
+static COMING: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long an open window gets to close before the new one appears.
+const WINDOW_CLOSES: Duration = Duration::from_millis(300);
+
+/// Brings the window to the front, with a new one-time code. No page may raise its own window, so an open one
+/// closes and a new one takes its place: there is never a second one. What was typed stays, the page keeps it.
+/// `center`: in the middle of the screen, wherever it was last.
 pub fn open(app: &App, center: bool) -> bool {
+    // A second request while a window is on its way would take the code away from the first one, which then
+    // shows "no access". The one on its way is the answer to both.
+    {
+        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
+        if coming.is_some_and(|since| since.elapsed() < WINDOW_COMES) {
+            return true;
+        }
+        *coming = Some(Instant::now());
+    }
     let Ok(code) = crate::hub::random_token() else { return false };
     *app.one_time_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code.clone());
     let center = if center { "&center=1" } else { "" };
-    crate::open_window(&format!("http://127.0.0.1:{}/#code={code}{center}", app.port));
+    let url = format!("http://127.0.0.1:{}/#code={code}{center}", app.port);
+    if app.windows.load(Ordering::SeqCst) == 0 {
+        crate::open_window(&url);
+        return true;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let _ = ask(&app, UiCommand::CloseWindows).await;
+        tokio::time::sleep(WINDOW_CLOSES).await;
+        crate::open_window(&url);
+    });
     true
 }
 
@@ -208,6 +238,7 @@ async fn serve(app: App, mut socket: WebSocket) -> anyhow::Result<()> {
         slot.take_if(|expected| expected == code).is_some()
     });
     if code {
+        *COMING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let token = json!({"type": "token", "token": &*app.ui_token}).to_string();
         socket.send(Message::Text(token.into())).await?;
     } else if hello["token"].as_str() != Some(&app.ui_token) {
