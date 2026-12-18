@@ -107,6 +107,7 @@ export default {
   "quota.10080": "Weekly quota",
   "quota.43200": "Monthly quota",
   "quota.hours": "{count}-hour quota",
+  "quota.model": "{quota} for {model}",
   "context": "Context",
   "usage.full": "{percent}% full",
   "usage.used": "{percent}% used",

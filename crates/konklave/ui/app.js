@@ -353,11 +353,14 @@ function runsWith(agent) {
   return [modelName(source, active.model), level].filter(Boolean).join(" · ");
 }
 
-const quotaName = (minutes) => known(`quota.${minutes}`, t("quota.hours", { count: Math.round(minutes / 60) }));
+function quotaName({ minutes, model }) {
+  const quota = known(`quota.${minutes}`, t("quota.hours", { count: Math.round(minutes / 60) }));
+  return model ? t("quota.model", { quota, model }) : quota;
+}
 
 function Usage({ agent }) {
   const reset = (at) => at - Date.now() < 864e5 ? t("usage.at", { time: formatTime(at) }) : t("usage.on", { time: formatDay(at) });
-  const rows = agent.limits.map((l) => [quotaName(l.minutes), l.used_percent, l.resets_at, "usage.used"]);
+  const rows = agent.limits.map((l) => [quotaName(l), l.used_percent, l.resets_at, "usage.used"]);
   if (agent.context_percent !== null) rows.unshift([t("context"), agent.context_percent, null, "usage.full"]);
   const { input, cached, output } = agent.tokens, total = input + cached + output;
   if (!rows.length && !total) return null;
@@ -371,9 +374,11 @@ function Usage({ agent }) {
 /** Control prompts exist in these languages, a model can answer in more. */
 const PROMPT_LANGUAGES = ["en", "zh"], REPLY_LANGUAGES = ["en", "zh", "de"];
 const NEARLY_USED = 85;
+/** The quota of a single model only matters to a column that runs it. */
+const concerns = (limit, agent) => !limit.model || !!agent.active.model?.toLowerCase().includes(limit.model.toLowerCase());
 const shortage = (agent) => [
   ...(agent.context_percent >= NEARLY_USED ? [t("shortage.context", { percent: agent.context_percent })] : []),
-  ...agent.limits.filter((l) => l.used_percent >= NEARLY_USED).map((l) => t("shortage.quota", { quota: quotaName(l.minutes), percent: l.used_percent })),
+  ...agent.limits.filter((l) => l.used_percent >= NEARLY_USED && concerns(l, agent)).map((l) => t("shortage.quota", { quota: quotaName(l), percent: l.used_percent })),
 ].join(", ");
 
 // ---- Column of a model -------------------------------------------------------------------------

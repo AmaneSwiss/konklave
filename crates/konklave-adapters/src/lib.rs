@@ -120,6 +120,17 @@ fn unknown(harness: &str) -> anyhow::Error {
     anyhow::anyhow!(human!("harness.unknown", name = harness, known = HARNESSES.join(", ")))
 }
 
+/// Reads `2027-01-11T23:55:40+00:00`. The programs always give times in UTC.
+pub(crate) fn epoch_ms(text: &str) -> Option<u64> {
+    let number = |from: usize, to: usize| text.get(from..to)?.parse::<u64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let time = number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
+    // Days since 1970 with a year that starts in March. That puts the leap day at the end.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year.checked_sub(1)?, month + 9) };
+    let days = (365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day).checked_sub(719_469)?;
+    Some((days * 86_400 + time) * 1000)
+}
+
 /// Output of an adapter with a fixed sender.
 struct Out {
     name: String,

@@ -107,6 +107,7 @@ export default {
   "quota.10080": "每周配额",
   "quota.43200": "每月配额",
   "quota.hours": "{count} 小时配额",
+  "quota.model": "{model} {quota}",
   "context": "上下文",
   "usage.full": "已占用 {percent}%",
   "usage.used": "已使用 {percent}%",

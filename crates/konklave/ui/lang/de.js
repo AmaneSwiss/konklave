@@ -107,6 +107,7 @@ export default {
   "quota.10080": "Wochenkontingent",
   "quota.43200": "Monatskontingent",
   "quota.hours": "{count}-Stunden-Kontingent",
+  "quota.model": "{quota} für {model}",
   "context": "Kontext",
   "usage.full": "{percent} % voll",
   "usage.used": "{percent} % verbraucht",

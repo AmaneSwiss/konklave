@@ -6,7 +6,7 @@ use crate::FILES_ONLY;
 use crate::claude::{below, inside, refusal, server_config, str_of};
 use crate::platform::{find, write_private};
 use crate::process::{JsonProcess, control};
-use crate::{Launch, MCP_NAME, MCP_TIMEOUT_S, Out, clip, hide, percent, role_text, used};
+use crate::{Launch, MCP_NAME, MCP_TIMEOUT_S, Out, clip, epoch_ms, hide, percent, role_text, used};
 use anyhow::{Context, Result, bail};
 use konklave_core::{
     Access, AgentCommand, AgentEvent, Choice, ImageId, Limit, ModelInfo, Provider, Tokens, TurnStatus, human,
@@ -584,22 +584,12 @@ fn limits(meters: &Value) -> Vec<Limit> {
         let used = m["used"].as_f64()? / m["limit"].as_f64().filter(|l| *l > 0.0)?;
         Some(Limit {
             minutes: 43_200,
+            model: None,
             used_percent: (used.clamp(0.0, 1.0) * 100.0) as u8,
             resets_at: m["resets_at"].as_str().and_then(epoch_ms),
         })
     };
     meters.as_array().into_iter().flatten().filter(|m| m["scope"] == "account").filter_map(limit).collect()
-}
-
-/// Reads `2027-01-11T23:55:40+00:00`. The CLI always gives times in UTC.
-fn epoch_ms(text: &str) -> Option<u64> {
-    let number = |from: usize, to: usize| text.get(from..to)?.parse::<u64>().ok();
-    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
-    let time = number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
-    // Days since 1970 with a year that starts in March. That puts the leap day at the end.
-    let (y, m) = if month > 2 { (year, month - 3) } else { (year.checked_sub(1)?, month + 9) };
-    let days = (365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day).checked_sub(719_469)?;
-    Some((days * 86_400 + time) * 1000)
 }
 
 #[cfg(test)]
@@ -801,7 +791,7 @@ mod tests {
     #[test]
     fn quota_is_read_from_the_monthly_credits() {
         let meters = json!([{"scope": "account", "used": 45035.2, "limit": 45383.2, "resets_at": "2027-01-11T23:55:40+00:00"}]);
-        let month = Limit { minutes: 43_200, used_percent: 99, resets_at: Some(1_799_711_740_000) };
+        let month = Limit { minutes: 43_200, model: None, used_percent: 99, resets_at: Some(1_799_711_740_000) };
         assert_eq!(limits(&meters), [month]);
         assert_eq!(epoch_ms("1970-01-01T00:00:01Z"), Some(1000));
         assert_eq!(epoch_ms("2024-02-29T00:00:00Z"), Some(1_709_164_800_000));

@@ -173,6 +173,8 @@ fn check_variable(name: &str, lang: Lang) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Limit {
     pub minutes: u64,
+    /// Counts only turns with this model, as the provider names it. `None`: counts everything.
+    pub model: Option<String>,
     pub used_percent: u8,
     pub resets_at: Option<Millis>,
 }

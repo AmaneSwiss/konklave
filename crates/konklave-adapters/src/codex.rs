@@ -717,6 +717,7 @@ fn limits(limits: &Value) -> Vec<Limit> {
         let window = limits.get(key)?;
         Some(Limit {
             minutes: window["windowDurationMins"].as_u64()?,
+            model: None,
             used_percent: u8::try_from(window["usedPercent"].as_u64()?.min(100)).ok()?,
             resets_at: window["resetsAt"].as_u64().map(|s| s * 1000),
         })
@@ -971,7 +972,7 @@ mod tests {
         assert!(matches!(events[..], [AgentEvent::LimitReached, AgentEvent::TurnFinished { .. }]));
         let usage = json!({"rateLimits": {"primary": {"usedPercent": 69, "windowDurationMins": 10080,
                            "resetsAt": 5}, "secondary": null}});
-        let week = Limit { minutes: 10080, used_percent: 69, resets_at: Some(5000) };
+        let week = Limit { minutes: 10080, model: None, used_percent: 69, resets_at: Some(5000) };
         assert_eq!(notify(&mut state(), "account/rateLimits/updated", usage), [AgentEvent::Limits(vec![week])]);
     }
 

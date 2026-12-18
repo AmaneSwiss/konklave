@@ -67,7 +67,8 @@ pub fn chats(remove: &[String]) -> Vec<Chat> {
 
 pub async fn run(launch: Launch, out: Out, mut commands: UnboundedReceiver<AgentCommand>) -> Result<()> {
     out.send(choose(&launch.choice));
-    out.send(AgentEvent::Limits(vec![Limit { minutes: 300, used_percent: 31, resets_at: None }]));
+    let limit = |minutes, model, used_percent| Limit { minutes, model, used_percent, resets_at: None };
+    out.send(AgentEvent::Limits(vec![limit(300, None, 31), limit(10_080, Some("Sim".to_owned()), 52)]));
     out.send(AgentEvent::Ready { session_id: Some(format!("sim-{}", launch.name)) });
     let mut next: Option<(String, bool, Option<PathBuf>)> = None;
     loop {

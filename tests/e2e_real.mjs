@@ -25,6 +25,15 @@ const idle = (k) => () => k.state().agents.every((a) => a.status === "idle");
 const approvals = (k, agent) => k.entries(agent, "approval").filter((a) => a.allowed === null && !a.expired);
 
 const tests = {
+  async "Claude shows its quotas before and after a turn"(k) {
+    const shown = () => k.agent("claude").limits.map((l) => `${l.minutes}${l.model ? ` ${l.model}` : ""}`).sort().join();
+    await k.until("quotas before the first turn", () => shown().includes("300") && shown().includes("10080"), 40);
+    const before = shown();
+    console.log(`    ${k.agent("claude").limits.map((l) => `${l.minutes} min${l.model ? ` ${l.model}` : ""}: ${l.used_percent}%`).join(", ")}`);
+    await k.send({ type: "send", agent: "claude", text: "Answer only with ok, without tools." });
+    await k.until("claude done", () => k.entries("claude", "turn_ended").length > 0 && idle(k)(), 60);
+    assert.equal(shown(), before, "the events of a turn do not remove any");
+  },
   async "Claude asks Codex"(k) {
     await k.send({ type: "send", agent: "codex", text: "The topic of today's meeting is AMBER, the gemstone. Feel free to pass it on. Answer only with ok, without tools." });
     await k.until("codex done", () => k.entries("codex", "turn_ended").length === 1, 60);

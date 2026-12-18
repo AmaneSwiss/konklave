@@ -3,7 +3,7 @@
 use crate::images::Images;
 use crate::platform::{program, rule_path, write_private};
 use crate::process::{JsonProcess, control};
-use crate::{Launch, MCP_NAME, MCP_TIMEOUT_S, Out, clip, percent, role_text, used};
+use crate::{Launch, MCP_NAME, MCP_TIMEOUT_S, Out, clip, epoch_ms, percent, role_text, used};
 use anyhow::{Result, bail};
 use konklave_core::text::ui_language;
 use konklave_core::{
@@ -23,6 +23,9 @@ const WRITING_TOOLS: [&str; 3] = ["Write", "Edit", "NotebookEdit"];
 const SHELLS: [&str; 2] = ["Bash", "PowerShell"];
 
 const NAME: &str = "Claude Code";
+
+/// Request id for the quotas. Their answer arrives among the other lines, nobody waits for it.
+const USAGE: &str = "konklave-usage";
 
 pub async fn run(launch: Launch, out: Out, mut commands: UnboundedReceiver<AgentCommand>) -> Result<()> {
     let private = |name: String, content: &str| write_private(&launch.runtime_dir, &name, content);
@@ -100,6 +103,7 @@ impl Session {
         }
         // Claude only names the session id with the first turn.
         self.out.send(AgentEvent::Ready { session_id: None });
+        self.ask_usage().await;
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
@@ -124,11 +128,26 @@ impl Session {
 
     async fn handle(&mut self, line: &Value) -> Result<()> {
         let (events, answer) = self.state.line(line);
+        let finished = events.iter().any(|e| matches!(e, AgentEvent::TurnFinished { .. }));
         events.into_iter().for_each(|e| self.out.send(e));
         if let Some(answer) = answer {
             self.process.write(&answer).await?;
         }
+        if finished {
+            self.ask_usage().await;
+        }
         Ok(())
+    }
+
+    /// Asks for the quotas of the account. Uses none of them. By itself, Claude Code only reports them during a
+    /// turn, and never the one for a single model.
+    async fn ask_usage(&mut self) {
+        // `detached`: a slow answer does not hold up the next turn.
+        let request = json!({"subtype": "get_usage", "skip_behaviors": true, "detached": true});
+        // If the program is gone, the next read explains it better.
+        if let Err(e) = self.process.write(&control(USAGE, request)).await {
+            tracing::debug!("{e:#}");
+        }
     }
 
     async fn ask(&mut self, request: Value) -> Result<Result<Value, String>> {
@@ -280,6 +299,8 @@ struct State {
     /// What Claude Code has reported for the session so far. `None`: continued, the earlier sum is unknown.
     counted: Option<Tokens>,
     limit_reached: bool,
+    /// Quotas as last reported.
+    limits: Vec<Limit>,
     /// Open approvals: id → tool input, which Claude expects back.
     approvals: HashMap<String, Value>,
     images: Images,
@@ -299,6 +320,7 @@ impl State {
             context: None,
             counted: None,
             limit_reached: false,
+            limits: Vec::new(),
             approvals: HashMap::new(),
             images,
         }
@@ -390,7 +412,21 @@ impl State {
             "rate_limit_event" => {
                 let info = &line["rate_limit_info"];
                 self.limit_reached = info["status"] == "rejected";
-                events.push(AgentEvent::Limits(limits(&info["unifiedWindows"])));
+                let mut limits = windows(&info["unifiedWindows"]);
+                if !limits.is_empty() {
+                    // The quotas of single models are missing here, so the known ones stay.
+                    limits.extend(self.limits.drain(..).filter(|l| l.model.is_some()));
+                    self.limits.clone_from(&limits);
+                    events.push(AgentEvent::Limits(limits));
+                }
+            }
+            "control_response" if line["response"]["request_id"] == USAGE => {
+                // Empty with an API key, or if the program could not reach the account. An old one refuses.
+                let limits = usage(&line["response"]["response"]["rate_limits"]);
+                if !limits.is_empty() {
+                    self.limits.clone_from(&limits);
+                    events.push(AgentEvent::Limits(limits));
+                }
             }
             "assistant" => {
                 let usage = &line["message"]["usage"];
@@ -482,16 +518,36 @@ impl State {
     }
 }
 
-fn limits(windows: &Value) -> Vec<Limit> {
+const WEEK: u64 = 10_080;
+const WINDOWS: [(&str, u64); 2] = [("five_hour", 300), ("seven_day", WEEK)];
+
+/// Quotas as `rate_limit_event` reports them: shares up to 1, times in seconds.
+fn windows(windows: &Value) -> Vec<Limit> {
     let window = |(key, minutes): (&str, u64)| {
         let window = windows.get(key)?;
         Some(Limit {
             minutes,
+            model: None,
             used_percent: (window["utilization"].as_f64()?.clamp(0.0, 1.0) * 100.0).round() as u8,
             resets_at: window["resetsAt"].as_u64().map(|s| s * 1000),
         })
     };
-    [("five_hour", 300), ("seven_day", 10_080)].into_iter().filter_map(window).collect()
+    WINDOWS.into_iter().filter_map(window).collect()
+}
+
+/// Quotas as `get_usage` reports them: percentages, times as text, in addition the weekly ones of single models.
+fn usage(limits: &Value) -> Vec<Limit> {
+    let limit = |minutes: u64, model: Option<String>, window: &Value| {
+        Some(Limit {
+            minutes,
+            model,
+            used_percent: window["utilization"].as_f64()?.clamp(0.0, 100.0).round() as u8,
+            resets_at: window["resets_at"].as_str().and_then(epoch_ms),
+        })
+    };
+    let account = WINDOWS.into_iter().filter_map(|(key, minutes)| limit(minutes, None, &limits[key]));
+    let models = limits["model_scoped"].as_array().into_iter().flatten();
+    account.chain(models.filter_map(|m| limit(WEEK, Some(str_of(&m["display_name"])), m))).collect()
 }
 
 fn file_of(input: &Value) -> Option<&str> {
@@ -622,7 +678,7 @@ mod tests {
         let mut state = state();
         let event = json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected",
             "unifiedWindows": {"five_hour": {"utilization": 0.31, "resetsAt": 7}}}});
-        let five = Limit { minutes: 300, used_percent: 31, resets_at: Some(7000) };
+        let five = Limit { minutes: 300, model: None, used_percent: 31, resets_at: Some(7000) };
         assert_eq!(feed(&mut state, event), [AgentEvent::Limits(vec![five])]);
         feed(
             &mut state,
@@ -633,6 +689,38 @@ mod tests {
                           "modelUsage": {"m": {"contextWindow": 1000}}});
         let events = feed(&mut state, done);
         assert_eq!(events[..2], [AgentEvent::ContextUsed { percent: 10 }, AgentEvent::LimitReached]);
+    }
+
+    #[test]
+    fn the_quota_of_a_single_model_survives_the_events_of_a_turn() {
+        let mut state = state();
+        let answer = |limits| {
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": USAGE,
+                   "response": {"rate_limits_available": true, "rate_limits": limits}}})
+        };
+        let limit = |minutes, model: Option<&str>, used_percent| Limit {
+            minutes,
+            model: model.map(str::to_owned),
+            used_percent,
+            resets_at: Some(1000),
+        };
+        let window = |percent: f64| json!({"utilization": percent, "resets_at": "1970-01-01T00:00:01.5+00:00"});
+        let mut fable = window(75.5);
+        fable["display_name"] = json!("Fable");
+        let all = json!({"five_hour": window(0.0), "seven_day": window(38.0), "seven_day_opus": null,
+                         "model_scoped": [fable]});
+        let week = limit(10_080, None, 38);
+        let fable = limit(10_080, Some("Fable"), 76);
+        assert_eq!(
+            feed(&mut state, answer(all)),
+            [AgentEvent::Limits(vec![limit(300, None, 0), week.clone(), fable.clone()])]
+        );
+        let event = |windows| json!({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": windows}});
+        let during = event(json!({"five_hour": {"utilization": 0.02, "resetsAt": 1},
+                                  "seven_day": {"utilization": 0.38, "resetsAt": 1}}));
+        assert_eq!(feed(&mut state, during), [AgentEvent::Limits(vec![limit(300, None, 2), week, fable])]);
+        assert_eq!(feed(&mut state, event(Value::Null)), [], "without numbers, the known ones stay");
+        assert_eq!(feed(&mut state, answer(Value::Null)), [], "there are no quotas with an API key");
     }
 
     #[test]
