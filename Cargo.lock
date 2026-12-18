@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "konklave"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "konklave-adapters"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "konklave-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
