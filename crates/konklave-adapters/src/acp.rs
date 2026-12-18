@@ -12,11 +12,12 @@
 //! its files stay as they are, and its chats are the ones the human sees in opencode too.
 
 use crate::antigravity;
-use crate::chats::{Chat, title_of};
+use crate::chats::{Chat, Places, title_of};
+use crate::history::{self, History};
 use crate::images::Images;
-use crate::platform::{program, write_private};
+use crate::platform::{private_dir, program, write_private};
 use crate::process::JsonProcess;
-use crate::{Launch, MCP_NAME, Out, clip, percent, role_text, used};
+use crate::{Launch, MCP_NAME, Out, clip, epoch_ms, percent, role_text, used};
 use anyhow::{Context, Result, anyhow, bail};
 use konklave_core::text::ui_language;
 use konklave_core::{Access, AgentCommand, AgentEvent, Choice, ImageId, ModelInfo, Tokens, TurnStatus, human};
@@ -24,9 +25,11 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 /// The programs that speak this protocol.
@@ -105,8 +108,8 @@ pub async fn run(
 }
 
 /// Folder that stands in for `~/.gemini`, next to the own copies of the project.
-fn home(copies: &Path) -> PathBuf {
-    copies.parent().unwrap_or(copies).join("antigravity")
+pub(crate) fn home(copies: &Path) -> PathBuf {
+    copies.parent().unwrap_or(copies).join(antigravity::OWN)
 }
 
 /// With `launch`, opencode knows its role and asks before it writes, runs a command, fetches a page or leaves the
@@ -148,7 +151,7 @@ pub async fn catalog(agent: Agent, cwd: &Path, runtime_dir: &Path) -> Result<Vec
 }
 
 /// Removes a chat of opencode. Its ACP server has no method for that (1.19), its command line does.
-async fn delete_opencode(cwd: &Path, id: &str) -> Result<()> {
+pub async fn delete_opencode(cwd: &Path, id: &str) -> Result<()> {
     let mut command = Command::new(program(Agent::Opencode.program()));
     command.args(["session", "delete", id]).current_dir(cwd).stdin(Stdio::null());
     let output = command.output().await?;
@@ -158,51 +161,80 @@ async fn delete_opencode(cwd: &Path, id: &str) -> Result<()> {
     bail!("opencode session delete: {}", String::from_utf8_lossy(&output.stderr).trim())
 }
 
-/// Chats of a project. Those of Antigravity only as far as Konklave started them, and it has no command to remove one.
-pub async fn chats(
-    agent: Agent,
-    cwd: &Path,
-    copies: &Path,
-    remove: &[String],
-) -> Result<(Vec<Chat>, Option<String>)> {
-    let mut process = match agent {
-        Agent::Antigravity => antigravity::serve(cwd, &home(copies))?,
-        Agent::Opencode => opencode(cwd, None)?,
+/// What a command of opencode prints. Through a pipe, opencode loses the end of long answers (1.19), so they go through
+/// a file.
+async fn ask_opencode(places: &Places, args: &[&str]) -> Result<Value> {
+    static FILES: AtomicU64 = AtomicU64::new(0);
+    let name = format!("opencode-{}-{}.json", std::process::id(), FILES.fetch_add(1, Ordering::Relaxed));
+    private_dir(&places.rooms)?;
+    let file = write_private(&places.rooms, &name, "")?;
+    let work = async {
+        let mut command = Command::new(program(Agent::Opencode.program()));
+        command.args(args).current_dir(&places.cwd).stdin(Stdio::null()).kill_on_drop(true);
+        // Not `output()`, which always replaces the file by a pipe.
+        let child = command.stdout(std::fs::File::create(&file)?).stderr(Stdio::piped()).spawn()?;
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            bail!("opencode {}: {}", args[0], String::from_utf8_lossy(&output.stderr).trim());
+        }
+        let text = std::fs::read(&file)?;
+        // Without any chat it prints nothing at all.
+        if text.trim_ascii().is_empty() { Ok(Value::Null) } else { Ok(serde_json::from_slice(&text)?) }
     };
+    let result = work.await;
+    let _ = std::fs::remove_file(&file);
+    result
+}
+
+/// Chats of all projects. The ACP server would only name the newest hundred, and `session list` only those of the
+/// project in which it runs. Those of sub-agents belong to another chat and go with it.
+pub async fn chats_of_opencode(places: &Places) -> Result<Vec<Chat>> {
+    let query = "SELECT id, title, time_updated AS updated, directory FROM session WHERE parent_id IS NULL";
+    let all = ask_opencode(places, &["db", query, "--format", "json"]).await?;
+    let chat = |session: &Value| Chat {
+        id: string(&session["id"]),
+        title: title_of(session["title"].as_str().unwrap_or_default()),
+        updated_at: session["updated"].as_u64().unwrap_or(0),
+        own: false,
+        project: string(&session["directory"]),
+    };
+    Ok(all.as_array().into_iter().flatten().map(chat).collect())
+}
+
+pub async fn dialog_of_opencode(places: &Places, id: &str) -> Result<History> {
+    Ok(history::opencode(&ask_opencode(places, &["export", id]).await?))
+}
+
+/// Chats of Antigravity: those of the human in `~/.gemini`, and those that Konklave began, in the folders of the rooms.
+pub async fn chats(places: &Places) -> Result<Vec<Chat>> {
+    let mut asked = JoinSet::new();
+    for (folder, own) in antigravity::folders(&places.rooms) {
+        let cwd = places.cwd.clone();
+        asked.spawn(async move { chats_in(&cwd, &folder, own).await });
+    }
+    let mut found = Vec::new();
+    while let Some(chats) = asked.join_next().await {
+        found.extend(chats??);
+    }
+    Ok(found)
+}
+
+async fn chats_in(cwd: &Path, folder: &Path, own: bool) -> Result<Vec<Chat>> {
+    let mut process = if own { antigravity::serve(cwd, folder)? } else { antigravity::serve_human(cwd)? };
     let early = &mut Vec::new();
     hello(&mut process, early).await?;
-    let mut error = None;
-    for id in remove {
-        if agent == Agent::Antigravity {
-            error = Some(human!("chat.no_removal", program = agent.name()));
-            break;
-        }
-        error = error.or(delete_opencode(cwd, id).await.err().map(|e| format!("{e:#}")));
-    }
-    let result = request(&mut process, early, 2, "session/list", json!({"cwd": cwd})).await?;
+    let result = request(&mut process, early, 2, "session/list", json!({})).await;
     process.shutdown().await;
-    let here = |session: &&Value| session["cwd"].as_str().is_some_and(|dir| same_folder(Path::new(dir), cwd));
     let chat = |session: &Value| Chat {
         id: string(&session["sessionId"]),
         title: title_of(session["title"].as_str().unwrap_or_default()),
-        updated_at: session["updatedAt"].as_str().and_then(millis).unwrap_or(0),
-        own: agent == Agent::Antigravity,
+        updated_at: session["updatedAt"].as_str().and_then(epoch_ms).unwrap_or(0),
+        own,
+        project: string(&session["cwd"]),
     };
-    let found = result["sessions"].as_array().into_iter().flatten().filter(here).map(chat).collect();
-    Ok((found, error))
-}
-
-/// `2026-12-17T15:24:57Z` as milliseconds since 1970.
-fn millis(time: &str) -> Option<u64> {
-    let number = |range: std::ops::Range<usize>| time.get(range)?.parse::<u64>().ok();
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    // Days since 1970, after Howard Hinnant: the year begins in March, so the leap day comes last.
-    let year = if month <= 2 { year.checked_sub(1)? } else { year };
-    let (era, in_era) = (year / 400, year % 400);
-    let in_year = (153 * ((month + 9) % 12) + 2) / 5 + day.checked_sub(1)?;
-    let days = (era * 146_097 + in_era * 365 + in_era / 4 - in_era / 100 + in_year).checked_sub(719_468)?;
-    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000)
+    let chats = result?["sessions"].as_array().into_iter().flatten().map(chat).collect::<Vec<_>>();
+    // Its index may still name what was removed.
+    Ok(chats.into_iter().filter(|chat| antigravity::holds(folder, &chat.id)).collect())
 }
 
 async fn hello(process: &mut JsonProcess, early: &mut Vec<Value>) -> Result<()> {
@@ -764,10 +796,6 @@ fn inside(path: &Path, folder: &Path) -> bool {
     plain && !folder.is_empty() && path.starts_with(&folder)
 }
 
-fn same_folder(a: &Path, b: &Path) -> bool {
-    inside(a, b) && inside(b, a)
-}
-
 fn string(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
@@ -980,12 +1008,5 @@ mod tests {
         };
         assert_eq!(chosen(&s.line(&call(MCP_NAME))), Some("yes"));
         assert!(s.line(&call("foreign")).1.is_empty());
-    }
-
-    #[test]
-    fn times_are_read_without_a_calendar() {
-        assert_eq!(millis("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(millis("2026-12-17T15:24:57Z"), Some(1_797_521_097_000));
-        assert_eq!(millis("yesterday"), None);
     }
 }

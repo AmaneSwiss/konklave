@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,8 @@ import { BIN, cleanUp, connect, png, start } from "./client.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "konklave-e2e-"));
 const project = mkdtempSync(join(tmpdir(), "konklave-e2e-project-"));
+const other = mkdtempSync(join(tmpdir(), "konklave-e2e-other-"));
+const home = mkdtempSync(join(tmpdir(), "konklave-e2e-home-"));
 // On Linux, the autostart entry then lands here instead of in the settings of whoever runs the test.
 process.env.XDG_CONFIG_HOME = join(dir, "config");
 
@@ -217,15 +219,90 @@ const tests = {
     await k.until("guest is gone", () => !k.agent("guest"));
     assert.match(await k.send({ type: "restart_agent", agent: "guest" }), /does not exist/);
   },
-  async "Viewing and removing the chats of a program, except the one in use"(k) {
-    const ids = async (remove) => {
-      delete k.chats.a;
-      assert.equal(await k.send({ type: "chats", agent: "a", remove }), null);
-      return (await k.until("list", () => k.chats.a)).chats.map((c) => [c.id, c.own, c.used_by]);
+  async "All rooms and all chats in one place"(k) {
+    const chats = () => Object.fromEntries((k.chats.sim?.chats ?? []).map((c) => [c.id, c]));
+    const program = (id) => ({ harness: "sim", id, project: chats()[id].project });
+    const mine = () => k.rooms().rooms.find((r) => r.current);
+    const column = (agent) => ({ kind: "column", room: mine().path, agent });
+    const read = async (source) => {
+      const count = k.dialogs.length;
+      assert.equal(await k.send({ type: "read_chat", source }), null);
+      return k.until("dialog", () => k.dialogs[count]);
     };
-    assert.deepEqual(await ids(), [["sim-a", true, "a"], ["sim-old", true, null], ["sim-foreign", false, null]]);
-    assert.match(await k.send({ type: "chats", agent: "b", remove: ["sim-old", "sim-a"] }), /a is working with this chat/);
-    assert.deepEqual(await ids(["sim-old"]), [["sim-a", true, "a"], ["sim-foreign", false, null]]);
+    assert.equal(await k.send({ type: "list_chats" }), null);
+    await k.until("both lists", () => k.rooms() && chats()["sim-a"]);
+    assert.deepEqual(Object.values(chats()).map((c) => [c.id, c.own, c.used_by?.agent ?? null]), [["sim-a", true, "a"], ["sim-old", true, null], ["sim-foreign", false, null], ["sim-away", false, null]]);
+    assert.deepEqual([mine().runs, mine().exists, mine().columns.map((c) => [c.agent, c.harness]).sort()], [true, true, [["a", "sim"], ["b", "sim"], ["c", "sim"], ["guest", null]]], "also who has left");
+
+    // Reading one of a program and one of this room.
+    const kept = await read({ kind: "program", ...program("sim-foreign") });
+    assert.deepEqual([kept.error, kept.entries.map((e) => e.entry.kind)], [null, ["input", "tool", "message"]]);
+    assert.ok((await read(column("a"))).entries.some((e) => e.entry.text?.includes("It is twelve.")));
+
+    // Titles are only for Konklave, and an empty one brings the original back.
+    for (const [title, shown] of [["  Garden  ", "Garden"], ["", "VS Code"]]) {
+      assert.equal(await k.send({ type: "rename_chat", source: { kind: "program", ...program("sim-foreign") }, title }), null);
+      await k.until(`title ${shown}`, () => chats()["sim-foreign"].title === shown);
+    }
+    await k.send({ type: "rename_chat", source: column("b"), title: "Parser" });
+    await k.until("title of a column", () => mine().columns.find((c) => c.agent === "b").title === "Parser");
+    await k.send({ type: "rename_chat", source: column("b"), title: "" });
+
+    // What somebody works with stays.
+    assert.match(await k.send({ type: "remove_chats", chats: [program("sim-old"), program("sim-a")] }), /a is working with this chat/);
+    assert.equal(await k.send({ type: "remove_chats", chats: [program("sim-old")] }), null);
+    await k.until("removed", () => !chats()["sim-old"]);
+    assert.ok(chats()["sim-a"] && chats()["sim-foreign"]);
+  },
+  async "Importing a chat: continued, or handed over as a file"(k) {
+    const source = (id) => ({ kind: "program", ...(({ harness, project }) => ({ harness, id, project }))(k.chats.sim.chats.find((c) => c.id === id)) });
+    const add = (name, id) => k.send({ type: "add_agent", spec: { name, harness: "sim", access: "ask" }, source: source(id) });
+    const imported = (name) => k.until(`imported for ${name}`, () => k.imported.find((i) => i.agent === name));
+    const asked = (name) => k.entries(name, "input").find((i) => i.about?.type === "chat");
+    const gone = async (name) => {
+      assert.equal(await k.send({ type: "remove_column", room: k.rooms().rooms.find((r) => r.current).path, agent: name }), null);
+      await k.until(`nothing is left of ${name}`, () => !k.agent(name) && !k.all().some((r) => r.agent === name));
+    };
+    // The same program in the same folder.
+    assert.equal(await add("again", "sim-foreign"), null);
+    assert.equal((await imported("again")).error, null);
+    await k.until("it shows what was said", () => k.entries("again", "message").some((m) => m.text.startsWith("It skips them.")));
+    assert.equal(asked("again"), undefined, "whoever continues needs no file");
+    await gone("again");
+
+    // From another folder: the new one gets a file, and so does somebody who already has a dialog.
+    assert.equal(await add("reader", "sim-away"), null);
+    assert.equal((await imported("reader")).error, null);
+    const file = (await k.until("told to read", () => asked("reader"))).text;
+    assert.ok(file.startsWith(k.shared()) && readFileSync(file, "utf8").includes("It skips them."), file);
+    const before = k.entries("c", "message").length;
+    assert.equal(await k.send({ type: "import_chat", agent: "c", source: source("sim-away") }), null);
+    await k.until("c reads it", () => asked("c") && k.status("c") === "idle" && k.entries("c", "message").length > before);
+    assert.equal(k.entries("c", "message").some((m) => m.text.startsWith("It skips them.")), false, "two conversations are not mixed up");
+    assert.match(await k.send({ type: "import_chat", agent: "nobody", source: { kind: "column", room: "/missing", agent: "x" } }) ?? (await imported(null)).error, /\S/);
+    await gone("reader");
+  },
+  async "Other rooms can be created, get a model and an earlier chat, and be deleted"(k) {
+    const room = () => k.rooms()?.rooms.find((r) => r.path === path);
+    const folder = join(other, "new"), open = { type: "open_room", path: folder, agents: ["sim"], hidden: true };
+    assert.match(await k.send(open), /\S/, "the folder is missing");
+    assert.match(await k.send({ ...open, path: "relative" }), /\S/);
+    assert.equal(await k.send({ ...open, create: true }), null);
+    const path = realpathSync(folder);
+    await k.until("the room runs", () => room()?.runs, 30);
+    assert.deepEqual(room().columns.map((c) => c.agent), ["sim"]);
+    assert.match(await k.send({ type: "remove_column", room: path, agent: "sim" }), /\S/, "its own Konklave is in charge");
+    assert.match(await k.send({ type: "remove_room", path: k.rooms().rooms.find((r) => r.current).path }), /\S/);
+
+    // A room that nobody runs gets its order at the start.
+    assert.equal(spawnSync(BIN, ["--stop", "--no-update", "--data-dir", dir, path], { stdio: "pipe", timeout: 60000 }).status, 0);
+    const source = { kind: "column", room: k.rooms().rooms.find((r) => r.current).path, agent: "a" };
+    assert.equal(await k.send({ type: "add_agent", room: path, hidden: true, source, spec: { name: "heir", harness: "sim", access: "ask" } }), null);
+    await k.until("it has arrived there", () => { k.send({ type: "list_chats" }); return room()?.columns.find((c) => c.agent === "heir")?.entries > 0; }, 30);
+
+    assert.equal(await k.send({ type: "remove_room", path }), null);
+    await k.until("the room is gone", () => k.rooms() && !room(), 40);
+    assert.ok(existsSync(path), "the project stays");
   },
   async "Address and key of an endpoint are remembered, shown to nobody and can be reset"(k) {
     const file = join(dir, "endpoints.json"), address = "http://127.0.0.1:9/v1", secret = "key-of-the-human";
@@ -380,7 +457,7 @@ const tests = {
 };
 
 try {
-  let k = await start(dir, ["a=sim", "b=sim", "c=sim"], { project });
+  let k = await start(dir, ["a=sim", "b=sim", "c=sim"], { project, home });
   await k.until("everyone is ready", () => k.state().agents.every((a) => a.status === "idle"));
   for (const [name, run] of Object.entries(tests)) {
     await k.until("everyone is idle", () => k.state().agents.every((a) => a.status === "idle"));
@@ -459,5 +536,5 @@ try {
   assert.equal(await k.exited, 0);
   console.log("ok  Quitting from the window");
 } finally {
-  await cleanUp(dir, project);
+  await cleanUp(dir, project, other, home);
 }

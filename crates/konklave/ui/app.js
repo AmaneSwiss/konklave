@@ -6,7 +6,7 @@ import { LANGUAGE_NAMES, counted, formatAmount, formatDay, formatTime, known, la
 // ---- Connection and state ----------------------------------------------------------------------
 
 const store = { connected: false, denied: false, state: null, records: new Map(), live: {}, replies: new Map(),
-  catalogs: {}, missing: {}, chats: {}, accounts: {}, templates: [], serverTemplates: [], zoom: null, diff: null };
+  catalogs: {}, missing: {}, chats: {}, rooms: null, dialog: null, imported: null, accounts: {}, templates: [], serverTemplates: [], zoom: null, diff: null };
 let socket, nextRequest = 1, scheduled = false, redraw = () => {};
 
 function changed() {
@@ -65,7 +65,10 @@ function receive(message) {
       if (message.error) store.missing[message.source] = message.error;
       else { delete store.missing[message.source]; store.catalogs[message.source] = message.models; }
       break;
-    case "chats": store.chats[message.agent] = message; break;
+    case "chats": store.chats[message.harness] = message; break;
+    case "rooms": store.rooms = message; break;
+    case "dialog": store.dialog = message; break;
+    case "imported": store.imported = message; break;
     case "account": store.accounts[message.harness] = message.account; break;
     case "state": setState(message.state); break;
     case "templates": store.templates = message.templates; break;
@@ -436,7 +439,7 @@ function Pane({ agent, span, focused, onFocus, openDialog }) {
   useEffect(toEnd);
   useEffect(() => { const o = new ResizeObserver(toEnd); o.observe(log.current); return () => o.disconnect(); }, []);
   const run = async (command) => { menu.current?.removeAttribute("open"); setError(await send(command)); };
-  const open = (dialog) => { menu.current.removeAttribute("open"); openDialog(dialog); };
+  const open = (dialog, about) => { menu.current.removeAttribute("open"); openDialog(dialog, about); };
   const name = agent.name;
   const busy = ["working", "waiting_agent", "waiting_approval"].includes(agent.status);
   const fresh = () => confirm(t("pane.fresh_confirm", { name })) && run({ type: "restart_agent", agent: name, fresh: true });
@@ -465,7 +468,7 @@ function Pane({ agent, span, focused, onFocus, openDialog }) {
             <hr />
             <button onClick=${() => open("roles")}>${t("roles")}</button>
             <button onClick=${() => open("servers")}>${t("servers")}</button>
-            <button onClick=${() => open(`chats:${name}`)}>${t("chats")}</button>
+            <button onClick=${() => open("rooms", { source: { kind: "column", room: store.state.project, agent: name } })}>${t("chats")}</button>
             <button onClick=${() => { menu.current.removeAttribute("open"); onFocus(); }}>${t(focused ? "pane.show_all" : "pane.enlarge")}</button>
             <button onClick=${() => run({ type: "restart_agent", agent: name })}>${t("pane.restart")}<small>${t("pane.restart_hint")}</small></button>
             <button onClick=${fresh}>${t("pane.fresh")}<small>${t("pane.fresh_hint", { name })}</small></button>
@@ -608,12 +611,12 @@ function Round({ chosen, changed, onToggle, onReset }) {
 
 // ---- Dialogs -----------------------------------------------------------------------------------
 
-function Dialog({ title, wide, onClose, children }) {
+function Dialog({ title, wide, kind = wide ? "wide" : "", onClose, children }) {
   const ref = useRef();
   useEffect(() => { ref.current.showModal(); }, []);
   // When the content changes, for instance from template to form, the focus goes straight to the first field.
   useEffect(() => { ref.current.querySelector("[autofocus]")?.focus(); }, [title]);
-  return html`<dialog class=${wide ? "wide" : ""} ref=${ref} onClose=${onClose} onClick=${(e) => e.target === ref.current && ref.current.close()}>
+  return html`<dialog class=${kind} ref=${ref} onClose=${onClose} onClick=${(e) => e.target === ref.current && ref.current.close()}>
     <div class="dialog"><header><h2>${title}</h2><button onClick=${() => ref.current.close()}>${t("close")}</button></header>${children}</div>
   </dialog>`;
 }
@@ -656,13 +659,13 @@ function Roles({ onClose }) {
   <//>`;
 }
 
-/** Name that does not exist in the room yet. */
-function freeName(base) {
-  const taken = store.state.agents.map((a) => a.name);
+/** Name that does not exist in the room yet. `taken`: names in another room. */
+function freeName(base, taken = store.state.agents.map((a) => a.name)) {
   for (let i = 1; ; i++) { const name = i === 1 ? base : `${base}-${i}`; if (!taken.includes(name)) return name; }
 }
 
-function AddAgent({ onClose }) {
+/** `room`: another room than this one, with the names `taken` there. `chat`: an earlier chat for the new model. */
+function AddAgent({ room = null, taken, chat = null, onClose }) {
   const [template, setTemplate] = useState(null), [error, setError] = useState(null), [asked, setAsked] = useState(null);
   const [spec, setSpec] = useState(null);
   const own = template?.base_url !== null;
@@ -683,7 +686,7 @@ function AddAgent({ onClose }) {
     setTemplate(it);
     setError(null);
     setAsked(null);
-    setSpec({ name: freeName(it.id), access: store.state.settings.new_access, choice: { model: null, effort: null }, base_url: it.base_url ?? "", key: "" });
+    setSpec({ name: freeName(it.id, taken), access: store.state.settings.new_access, choice: { model: null, effort: null }, base_url: it.base_url ?? "", key: "" });
     if (it.base_url && !it.missing && (it.has_key || !it.needs_key)) discover({ id: it.id, base_url: it.base_url, key_env: null });
   };
   const set = (key) => (e) => setSpec({ ...spec, [key]: e.target.value });
@@ -695,15 +698,16 @@ function AddAgent({ onClose }) {
   const submit = async (e) => {
     e.preventDefault();
     const { name, access, choice, prompt_language = null, reply_language = null } = spec;
-    const failed = await send({ type: "add_agent", key: own ? typed() : null, spec: { name: name.trim(), harness: template.harness, access, ...choice, prompt_language, reply_language, provider: own ? provider() : null } });
+    const failed = await send({ type: "add_agent", room, source: chat, key: own ? typed() : null, spec: { name: name.trim(), harness: template.harness, access, ...choice, prompt_language, reply_language, provider: own ? provider() : null } });
     if (failed) setError(failed); else onClose();
   };
   if (!template) {
-    return html`<${Dialog} title=${t("add")} onClose=${onClose}><ul class="cards">
+    return html`<${Dialog} title=${room ? t("add.to", { room: baseName(room) }) : t("add")} onClose=${onClose}>
+      ${chat && html`<p class="hint">${t("add.source_hint")}</p>`}<ul class="cards">
       ${store.templates.map((it) => html`<li key=${it.id}><button onClick=${() => pick(it)}><b>${it.label}</b><span>${it.note}</span>${(it.missing || (it.needs_key && !it.has_key)) && html`<small>${t(it.missing ? "add.program_missing" : "add.key_missing")}</small>`}</button></li>`)}</ul><//>`;
   }
   const models = store.catalogs[source], missing = store.missing[source];
-  const readers = store.state.agents.filter((a) => !a.private).map((a) => a.name);
+  const readers = room ? taken : store.state.agents.filter((a) => !a.private).map((a) => a.name);
   return html`<${Dialog} title=${t("add.title", { name: template.label })} onClose=${onClose}>
     <form class="stack" onSubmit=${submit}>
       ${template.missing && html`<p class="hint missing">${template.missing}</p>`}
@@ -779,19 +783,183 @@ function Servers({ onClose }) {
     <p class="note">${t("servers.reload_hint")}</p><//>`;
 }
 
-function Traffic({ onClose, onJump }) {
-  const all = [...store.records.values()].flat().filter((r) => r.entry.kind === "input" && r.entry.from.type === "agent").sort((a, b) => a.seq - b.seq);
-  const panel = useRef(), stick = useRef(true);
-  useEffect(() => { if (stick.current) panel.current.scrollTop = panel.current.scrollHeight; }, [all.length]);
-  return html`<aside class="traffic" aria-label=${t("traffic.label")} ref=${panel}
-    onScroll=${(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}>
-    <header><h2>${t("traffic.title")}</h2><button onClick=${onClose}>${t("close")}</button></header>
-    ${all.length === 0 && html`<p class="empty">${t("traffic.empty")}</p>`}
-    <ol>${all.map((r) => html`<li key=${r.seq} class=${r.entry.purpose === "result" ? "result" : ""}><button onClick=${() => onJump(r)}>
-      <span class="who"><${Name} name=${r.entry.from.name} /> → <${Name} name=${r.agent} /></span><time>${formatTime(r.at)}</time>
-      <span class="kind">${[kindOf(r.entry), r.entry.images?.length && `▧ ${counted("images", r.entry.images.length)}`].filter(Boolean).join(" · ")}</span>
-      <span class="what">${r.entry.text}</span></button></li>`)}</ol>
-    <footer><button onClick=${() => navigator.clipboard.writeText(store.shared)}>${t("traffic.copy")}</button><b>${t("traffic.folder")}</b> ${t("traffic.folder_hint")}<code>${store.shared}</code></footer></aside>`;
+// ---- Chats and rooms ---------------------------------------------------------------------------
+
+const baseName = (path) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+const keyOf = (source) => source.kind === "column" ? `${source.room}\n${source.agent}` : `${source.harness} ${source.id}`;
+const moment = (at) => `${formatDay(at)}, ${formatTime(at)}`;
+
+/** Everything the list shows: one group per room, then one per folder without a room. */
+function groupsOf(rooms, chats) {
+  const column = (room) => (c) => ({ source: { kind: "column", room: room.path, agent: c.agent }, title: c.title ?? c.agent, given: c.title, harness: c.harness, at: c.updated_at, entries: c.entries, left: !c.harness, room });
+  const program = (c) => ({ source: { kind: "program", harness: c.harness, id: c.id, project: c.project }, title: c.title || t("chats.untitled"), harness: c.harness, at: c.updated_at, own: c.own });
+  const free = chats.filter((c) => !c.used_by).sort((a, b) => b.updated_at - a.updated_at);
+  const byFolder = Map.groupBy(free, (c) => c.project);
+  const order = (room) => room.current ? 0 : room.runs ? 1 : 2;
+  const inside = [...rooms].sort((a, b) => order(a) - order(b) || byName(a.path, b.path)).map((room) => ({
+    path: room.path, room, rows: [...room.columns.map(column(room)), ...(byFolder.get(room.path) ?? []).map(program)] }));
+  const known = new Set(rooms.map((room) => room.path));
+  const outside = [...byFolder].filter(([path]) => !known.has(path)).map(([path, all]) => ({ path, room: null, rows: all.map(program) }));
+  return { inside, outside };
+}
+
+/** Does a model of a room work with this chat? */
+const isActive = (row) => row.left === false;
+
+const describe = (row) => [isActive(row) && t("rooms.active"), row.harness && (PROGRAMS[row.harness] ?? row.harness), row.entries !== undefined && counted("entries", row.entries), row.at > 0 && moment(row.at),
+  row.left && t("rooms.left"), row.own === false && t("chats.foreign")].filter(Boolean).join(" · ");
+
+/**
+ * All rooms with their chats, and what the programs keep besides. `source`: the chat that is shown at first.
+ * `onAdd` opens the form for a new model.
+ */
+function Rooms({ source, onAdd, onClose }) {
+  const [view, setView] = useState(source ? { chat: source } : {}), [error, setError] = useState(null), [note, setNote] = useState(null);
+  const [text, setText] = useState(""), [program, setProgram] = useState(""), [leaving, setLeaving] = useState(new Set());
+  const { rooms, error: roomsError } = store.rooms ?? {}, programs = Object.entries(store.chats);
+  const run = async (command) => { setNote(null); const failed = await send(command); setError(failed); return !failed; };
+  useEffect(() => { run({ type: "list_chats" }); }, []);
+  // Every answer lists what is really left.
+  useEffect(() => setLeaving(new Set()), [store.rooms, ...programs.map(([, found]) => found)]);
+  const show = (chat) => { store.dialog = null; setView({ chat }); run({ type: "read_chat", source: chat }); };
+  useEffect(() => { if (source) show(source); }, []);
+  if (!rooms) return html`<${Dialog} title=${t("rooms")} kind="rooms" onClose=${onClose}><p class="note" role="status">${error ?? t("chats.loading")}</p><//>`;
+
+  const { inside, outside } = groupsOf(rooms, programs.flatMap(([, found]) => found.chats));
+  const all = [...inside, ...outside].flatMap((group) => group.rows);
+  const chosen = view.chat && all.find((row) => keyOf(row.source) === keyOf(view.chat));
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+  const fits = (row, path) => (!program || row.harness === program) && words.every((word) => `${row.title} ${path}`.toLowerCase().includes(word));
+  const filtered = words.length > 0 || program !== "";
+  /** Program chats go in one step, the dialogs of models one by one. Only the first error is shown. */
+  const remove = async (rows) => {
+    setView({}); setNote(null); setError(null);
+    setLeaving(new Set([...leaving, ...rows.map((row) => keyOf(row.source))]));
+    const programs = rows.filter((row) => row.source.kind === "program").map(({ source: { kind, ...chat } }) => chat);
+    const commands = rows.filter((row) => row.source.kind === "column").map(({ source }) => ({ type: "remove_column", room: source.room, agent: source.agent }));
+    if (programs.length) commands.push({ type: "remove_chats", chats: programs });
+    let failed = null;
+    for (const command of commands) failed = await send(command) ?? failed;
+    if (failed) { setError(failed); setLeaving(new Set()); }
+  };
+  const removeAll = (rows) => {
+    if (rows.length === 1) return removeOne(rows[0]);
+    const foreign = rows.filter((row) => row.own === false).length;
+    if (confirm(t(foreign ? "chats.all_foreign_confirm" : "chats.all_confirm", { count: rows.length, foreign }))) remove(rows);
+  };
+  const removeOne = (row) => {
+    const question = row.source.kind === "program" ? row.own ? "rooms.chat_confirm" : "chats.foreign_confirm" : row.left ? "rooms.left_confirm" : "rooms.column_confirm";
+    if (confirm(t(question, { title: row.title, program: PROGRAMS[row.harness] }))) remove([row]);
+  };
+  const rename = (row) => {
+    const title = prompt(t("rooms.rename_prompt"), row.title);
+    if (title !== null && title.trim() !== row.title) run({ type: "rename_chat", source: row.source, title });
+  };
+  const openRoom = (path) => run({ type: "open_room", path }).then((done) => done && setNote(t("rooms.opening", { room: baseName(path) })));
+  const removeRoom = (group) => confirm(t("rooms.remove_confirm", { room: baseName(group.path), path: group.path })) && run({ type: "remove_room", path: group.path }).then((done) => done && setView({}));
+  const addTo = (room, from = null) => onAdd(room.current ? { chat: from } : { room: room.path, taken: room.columns.filter((c) => c.harness).map((c) => c.agent), chat: from });
+
+  const Row = (row) => html`<li key=${keyOf(row.source)}><button class=${isActive(row) ? "active" : ""} aria-current=${chosen === row} disabled=${leaving.has(keyOf(row.source))} onClick=${() => show(row.source)}>
+    <b style=${row.room?.current && find(row.source.agent) ? { color: hue(row.source.agent) } : null}>${row.title}</b><span>${describe(row)}</span></button></li>`;
+  const Group = (group) => {
+    const rows = group.rows.filter((row) => fits(row, group.path)), { room } = group;
+    if (filtered && !rows.length) return null;
+    const idle = rows.filter((row) => !isActive(row) && !leaving.has(keyOf(row.source)));
+    return html`<details class="place" key=${group.path} open=${filtered || !!room?.current || rows.some((row) => row === chosen)}>
+      <summary><b>${baseName(group.path)}</b> ${room?.current ? html`<span class="tag">${t("rooms.current")}</span>` : room?.runs ? html`<span class="tag">${t("rooms.runs")}</span>` : room && !room.exists ? html`<span class="reads">${t("rooms.missing")}</span>` : null}
+        <span class="count">${rows.length}</span><code>${group.path}</code></summary>
+      <div class="actions">
+        ${room && !room.current && room.exists && html`<button onClick=${() => openRoom(group.path)}>${t("rooms.open")}</button>`}
+        ${room?.exists && html`<button onClick=${() => addTo(room)}>${t("rooms.new_chat")}</button>`}
+        ${!room && group.path && html`<button onClick=${() => { setError(null); setView({ create: group.path }); }}>${t("rooms.make")}</button>`}
+        ${idle.length > 0 && html`<button class="danger" onClick=${() => removeAll(idle)}>${t("chats.remove_all", { count: idle.length })}</button>`}
+        ${room && !room.current && html`<button class="danger" onClick=${() => removeRoom(group)}>${t("rooms.remove")}</button>`}</div>
+      ${room?.current && html`<p class="shared"><b>${t("rooms.shared")}</b> ${t("rooms.shared_hint")}<code>${store.shared}</code><button onClick=${() => navigator.clipboard.writeText(store.shared)}>${t("rooms.copy")}</button></p>`}
+      <ul>${rows.map(Row)}</ul></details>`;
+  };
+  const places = outside.map(Group).filter(Boolean), errors = [error, roomsError, ...programs.map(([harness, found]) => found.error && `${PROGRAMS[harness] ?? harness}: ${found.error}`)].filter(Boolean);
+  const found = inside.map(Group).filter(Boolean);
+  return html`<${Dialog} title=${t("rooms")} kind="rooms" onClose=${onClose}>
+    <div class=${`split ${chosen || view.create !== undefined ? "chosen" : ""}`}>
+      <section class="list" aria-label=${t("rooms.list")}>
+        <div class="filter"><input type="search" value=${text} onInput=${(e) => setText(e.target.value)} aria-label=${t("rooms.search")} placeholder=${t("rooms.search")} />
+          <select aria-label=${t("rooms.program")} value=${program} onChange=${(e) => setProgram(e.target.value)}><option value="">${t("rooms.all_programs")}</option>
+            ${programs.map(([harness]) => html`<option value=${harness}>${PROGRAMS[harness] ?? harness}</option>`)}</select>
+          <button onClick=${() => { setError(null); setView({ create: "" }); }}>${t("rooms.create")}</button></div>
+        ${errors.map((line) => html`<p class="error" role="alert">${line}</p>`)}
+        ${note && html`<p class="note" role="status">${note}</p>`}
+        ${found}
+        ${places.length > 0 && html`<h3>${t("rooms.outside")}</h3><p class="note">${t("rooms.outside_hint")}</p>${places}`}
+        ${!found.length && !places.length && html`<p class="note">${t("rooms.none")}</p>`}
+      </section>
+      <section class="view" aria-label=${chosen?.title ?? t("rooms.create")}>
+        ${view.create !== undefined ? html`<${NewRoom} key=${view.create} path=${view.create} folders=${outside.map((group) => group.path)} onBack=${() => setView({})} onDone=${(path) => { setView({}); setNote(t("rooms.opening", { room: baseName(path) })); }} />`
+          : chosen ? html`<header><button class="back" onClick=${() => setView({})}>${t("rooms.back")}</button><div><h3>${chosen.title}</h3><span>${describe(chosen)}</span></div></header>
+            <div class="actions"><button class="primary" aria-expanded=${!!view.importing} onClick=${() => setView({ ...view, importing: !view.importing })}>${t("rooms.import")}</button>
+              <button onClick=${() => rename(chosen)}>${t("rooms.rename")}</button><button class="danger" onClick=${() => removeOne(chosen)}>${t("rooms.delete")}</button></div>
+            ${view.importing && html`<${ImportForm} key=${keyOf(chosen.source)} row=${chosen} rooms=${rooms.filter((room) => room.exists)} onNew=${(room) => addTo(room, chosen.source)}
+              onSent=${(room) => { setView({ chat: chosen.source }); if (!room.current) setNote(t("rooms.opening", { room: baseName(room.path) })); }} />`}
+            <${Kept} source=${chosen.source} />`
+          : html`<p class="empty">${t("rooms.choose")}</p>`}
+      </section>
+    </div><//>`;
+}
+
+/** What was said in a chat, only to read. */
+function Kept({ source }) {
+  const log = useRef(), kept = store.dialog, mine = kept && keyOf(kept.source) === keyOf(source);
+  useEffect(() => { if (mine) log.current.scrollTop = log.current.scrollHeight; }, [kept]);
+  // The same objects as long as the chat is the same, so that nothing is drawn twice.
+  if (mine) kept.records ??= kept.entries.map(({ at, entry }, seq) => ({ seq, at, entry, agent: source.agent ?? "" }));
+  return html`<div class="log" ref=${log}>
+    ${!mine && html`<p class="note" role="status">${t("rooms.reading")}</p>`}
+    ${mine && kept.error && html`<p class="error" role="alert">${kept.error}</p>`}
+    ${mine && !kept.error && !kept.records.length && html`<p class="note">${t("rooms.silent")}</p>`}
+    ${mine && kept.older > 0 && html`<p class="note">${t("rooms.older", { count: kept.older })}</p>`}
+    ${mine && kept.records.map((record) => html`<div class="entry" key=${record.seq}><${Entry} record=${record} lang=${language()} /></div>`)}</div>`;
+}
+
+/** Into which room a chat goes, and to whom there. */
+function ImportForm({ row, rooms, onNew, onSent }) {
+  const [path, setPath] = useState((rooms.find((room) => room.current) ?? rooms[0])?.path), [agent, setAgent] = useState(""), [error, setError] = useState(null);
+  const room = rooms.find((it) => it.path === path);
+  if (!room) return null;
+  // Nobody needs to be told what they said themselves.
+  const agents = room.columns.filter((c) => c.harness && !(row.source.kind === "column" && row.source.room === path && row.source.agent === c.agent));
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!agent) return onNew(room);
+    const failed = await send({ type: "import_chat", room: room.path, agent, source: row.source });
+    if (failed) setError(failed); else onSent(room);
+  };
+  return html`<form class="stack hint" onSubmit=${submit}><div class="pair">
+      <label>${t("rooms.import_room")} <select value=${path} onChange=${(e) => { setPath(e.target.value); setAgent(""); }}>${rooms.map((it) => html`<option value=${it.path}>${it.current ? t("rooms.current") : baseName(it.path)}</option>`)}</select></label>
+      <label>${t("rooms.import_for")} <select value=${agent} onChange=${(e) => setAgent(e.target.value)}><option value="">${t("rooms.import_new")}</option>
+        ${agents.map((c) => html`<option value=${c.agent}>${t("rooms.import_agent", { name: c.agent })}</option>`)}</select></label></div>
+    <small>${t(agent ? "rooms.import_agent_hint" : "add.source_hint")}</small>
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+    <div class="actions"><button class="primary">${t(agent ? "rooms.import" : "rooms.import_choose")}</button></div></form>`;
+}
+
+/** Every room belongs to a folder. `folders`: those in which the programs were already running. */
+function NewRoom({ path: start, folders, onBack, onDone }) {
+  const programs = store.templates.filter((it) => it.base_url === null);
+  const [path, setPath] = useState(start), [create, setCreate] = useState(false), [error, setError] = useState(null);
+  const [agents, setAgents] = useState(programs.filter((it) => ["claude", "codex"].includes(it.id) && !it.missing).map((it) => it.harness));
+  const submit = async (e) => {
+    e.preventDefault();
+    const failed = await send({ type: "open_room", path, create, agents });
+    if (failed) setError(failed); else onDone(path);
+  };
+  return html`<header><button class="back" onClick=${onBack}>${t("rooms.back")}</button><div><h3>${t("rooms.create")}</h3></div></header>
+    <form class="stack" onSubmit=${submit}><p class="note">${t("rooms.create_hint")}</p>
+      <label>${t("rooms.path")} <input required autofocus class="mono" list="folders" value=${path} onInput=${(e) => setPath(e.target.value)} placeholder=${t("rooms.path_example")} /></label>
+      <datalist id="folders">${folders.map((folder) => html`<option value=${folder} />`)}</datalist>
+      <label class="check"><input type="checkbox" checked=${create} onChange=${(e) => setCreate(e.target.checked)} /> ${t("rooms.create_folder")}</label>
+      <fieldset><legend>${t("rooms.models")}</legend>${programs.map((it) => html`<label class="check" title=${it.missing}><input type="checkbox" disabled=${!!it.missing} checked=${agents.includes(it.harness)}
+        onChange=${(e) => setAgents(e.target.checked ? [...agents, it.harness] : agents.filter((a) => a !== it.harness))} /> ${it.label}</label>`)}</fieldset>
+      ${error && html`<p class="error" role="alert">${error}</p>`}
+      <div class="actions"><button class="primary" disabled=${!agents.length}>${t("rooms.create_submit")}</button></div></form>`;
 }
 
 // ---- Window ------------------------------------------------------------------------------------
@@ -819,30 +987,6 @@ const THEMES = ["konklave", "slate", "paper", "contrast"];
 const PROGRAMS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", opencode: "opencode", abacus: "Abacus CLI", sim: "Sim" };
 // Programs that also work without an account.
 const ACCOUNT_OPTIONAL = ["opencode"];
-
-/** The chats that the program of a column keeps of this project. */
-function Chats({ agent, onClose }) {
-  const [error, setError] = useState(null), [leaving, setLeaving] = useState([]);
-  const found = store.chats[agent.name], chats = found?.chats ?? [];
-  const ask = async (remove = []) => setError(await send({ type: "chats", agent: agent.name, remove }));
-  useEffect(() => { delete store.chats[agent.name]; changed(); ask(); }, []);
-  // Every answer lists what is really left.
-  useEffect(() => setLeaving([]), [found]);
-  const remove = async (all) => { setLeaving([...leaving, ...all.map((c) => c.id)]); await ask(all.map((c) => c.id)); };
-  const title = (chat) => chat.title || t("chats.untitled");
-  // Everything nobody in the room works with, whoever began it.
-  const old = chats.filter((c) => !c.used_by), foreign = old.filter((c) => !c.own).length;
-  return html`<${Dialog} title=${t("chats.title", { program: PROGRAMS[agent.harness] ?? agent.harness })} onClose=${onClose}>
-    <p class="note">${t("chats.intro", { program: PROGRAMS[agent.harness] ?? agent.harness })}</p>
-    ${(error || found?.error) && html`<p class="error" role="alert">${error ?? found.error}</p>`}
-    ${!found && !error && html`<p class="note" role="status">${t("chats.loading")}</p>`}
-    ${found && !found.error && !chats.length && html`<p class="note">${t("chats.none")}</p>`}
-    <ul class="servers chats">${chats.map((chat) => html`<li key=${chat.id}><div><b>${title(chat)}</b>
-      <span>${formatDay(chat.updated_at)}, ${formatTime(chat.updated_at)}${chat.used_by ? ` · ${t("chats.used_by", { name: chat.used_by })}` : chat.own ? "" : ` · ${t("chats.foreign")}`}</span></div>
-      ${!chat.used_by && html`<button class="danger" disabled=${leaving.includes(chat.id)} aria-label=${t("chats.remove", { title: title(chat) })}
-        onClick=${() => (chat.own || confirm(t("chats.foreign_confirm", { title: title(chat) }))) && remove([chat])}>${t("remove")}</button>`}</li>`)}</ul>
-    ${old.length > 1 && html`<div class="actions"><button class="danger" disabled=${leaving.length > 0} onClick=${() => confirm(t(foreign ? "chats.all_foreign_confirm" : "chats.all_confirm", { count: old.length, foreign })) && remove(old)}>${t("chats.remove_all", { count: old.length })}</button></div>`}<//>`;
-}
 
 function Settings({ onClose }) {
   const { settings, system_language: system } = store.state;
@@ -933,7 +1077,7 @@ function App() {
     addEventListener("resize", resized);
     return () => { document.removeEventListener("toggle", opened, true); removeEventListener("resize", resized); };
   }, []);
-  const [dialog, setDialog] = useState(null), [traffic, setTraffic] = useState(false), [focus, setFocus] = useState(null);
+  const [dialog, setDialog] = useState(null), [about, setAbout] = useState({}), [focus, setFocus] = useState(null);
   const [barError, setBarError] = useState(null), [jump, setJump] = useState(null);
   // Who gets a message to several models. Without a choice of the human: everyone who is nobody's sub-agent.
   const [picked, setPicked] = useState(null);
@@ -945,6 +1089,13 @@ function App() {
     observer.observe(area.current);
     return () => observer.disconnect();
   }, [!!store.state]);
+  const openDialog = (name, about = {}) => { setAbout(about); setDialog(name); };
+  // A chat that was imported into this room appears in its column.
+  useEffect(() => {
+    if (!store.imported) return;
+    if (store.imported.error) setBarError(store.imported.error); else setDialog((current) => current === "rooms" ? null : current);
+    store.imported = null;
+  }, [store.imported]);
   // Only after drawing, because the jump can bring a hidden column back.
   useEffect(() => { if (jump) { jumpTo(jump.seq); setJump(null); } }, [jump]);
 
@@ -973,12 +1124,12 @@ function App() {
   document.title = open.length ? `(${open.length}) Konklave` : "Konklave";
 
   const actions = html`
-    <button onClick=${show(() => setDialog("add"))}>${t("add")}</button>
+    <button onClick=${show(() => openDialog("add"))}>${t("add")}</button>
     <button onClick=${show(() => setDialog("servers"))}>${t("servers")}</button>
     <button onClick=${show(() => setDialog("roles"))}>${t("roles")}</button>
-    <button aria-pressed=${traffic} onClick=${show(() => setTraffic(!traffic))}>${t("traffic")}</button>
+    <button onClick=${show(() => openDialog("rooms"))}>${t("rooms")}</button>
     <button onClick=${show(() => setDialog("settings"))}>${t("settings")}</button>`;
-  const borrower = lentTo && find(lentTo), chatsOf = dialog?.startsWith("chats:") && find(dialog.slice(6));
+  const borrower = lentTo && find(lentTo);
   return html`
     <header class="bar">
       <h1>Konklave</h1><span class="project" title=${project}>${project.split(/[\\/]/).at(-1)}</span>
@@ -998,17 +1149,16 @@ function App() {
     ${halted && html`<p class="banner">${t("room.halted")}</p>`}
     <div class="room">
       <main class="grid" ref=${area} style=${{ gridTemplateColumns: `repeat(${grid.tracks}, minmax(0, 1fr))` }}>
-        ${shown.length === 0 && html`<div class="empty"><b>${t("room.empty")}</b><button class="primary" onClick=${() => setDialog("add")}>${t("add")}</button></div>`}
+        ${shown.length === 0 && html`<div class="empty"><b>${t("room.empty")}</b><button class="primary" onClick=${() => openDialog("add")}>${t("add")}</button></div>`}
         ${shown.map((agent, i) => html`<${Pane} key=${agent.name} agent=${agent} span=${grid.span(i)}
-          focused=${focus === agent.name} onFocus=${() => setFocus(focus === agent.name ? null : agent.name)} openDialog=${setDialog} />`)}
+          focused=${focus === agent.name} onFocus=${() => setFocus(focus === agent.name ? null : agent.name)} openDialog=${openDialog} />`)}
       </main>
-      ${traffic && html`<${Traffic} onClose=${() => setTraffic(false)} onJump=${goTo} />`}
     </div>
     ${agents.length > 1 && html`<${Round} chosen=${chosen} changed=${picked !== null} onToggle=${toggle} onReset=${() => setPicked(null)} />`}
     ${dialog === "roles" && html`<${Roles} onClose=${closed("roles")} />`}
-    ${dialog === "add" && html`<${AddAgent} onClose=${closed("add")} />`}
+    ${dialog === "add" && html`<${AddAgent} ...${about} onClose=${closed("add")} />`}
     ${dialog === "servers" && html`<${Servers} onClose=${closed("servers")} />`}
-    ${chatsOf && html`<${Chats} key=${chatsOf.name} agent=${chatsOf} onClose=${closed(dialog)} />`}
+    ${dialog === "rooms" && html`<${Rooms} ...${about} onAdd=${(about) => openDialog("add", about)} onClose=${closed("rooms")} />`}
     ${dialog === "settings" && html`<${Settings} onClose=${closed("settings")} />`}
     ${store.diff && html`<${Diff} key=${store.diff.id} ...${store.diff} onClose=${() => { store.diff = null; changed(); }} />`}
     ${store.zoom && html`<${Dialog} title=${store.zoom.caption || t("image")} wide onClose=${() => { store.zoom = null; changed(); }}><img src=${store.zoom.url} alt=${store.zoom.caption || t("image")} /><//>`}`;

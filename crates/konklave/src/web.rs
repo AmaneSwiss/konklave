@@ -189,8 +189,13 @@ async fn control(State(app): State<App>, headers: HeaderMap, UrlPath(action): Ur
         return StatusCode::UNAUTHORIZED;
     }
     match action.as_str() {
-        "open" if open(&app, false) => {}
-        "open" => return StatusCode::INTERNAL_SERVER_ERROR,
+        "open" => {
+            // Whoever opens it may have left something to do here.
+            let _ = app.hub.send(HubMessage::Orders);
+            if !open(&app, false) {
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
+        }
         "stop" => quit_soon(&app),
         _ => return StatusCode::NOT_FOUND,
     }

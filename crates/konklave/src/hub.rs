@@ -4,24 +4,26 @@
 
 use crate::autostart::Autostart;
 use crate::endpoints::Endpoints;
+use crate::imports::{self, Order, Source};
+use crate::rooms::{Rooms, typed_folder};
 use crate::settings::{Settings, system_language};
-use crate::store::Store;
+use crate::store::{COLUMN, Column, Store, column_id};
 use crate::trees::{Refusal, Trees};
 use anyhow::Result;
 use konklave_adapters::{
-    ACCOUNTS, Chat, Commands, HARNESSES, Images, Launch, accepts_provider, catalog, chats, launch, sign_in,
-    signed_in,
+    ACCOUNTS, Chat, ChatRef, Commands, HARNESSES, History, Images, Launch, Places, accepts_provider, catalog,
+    chats, continues, dialog, launch, remove_chats, sign_in, signed_in,
     templates::{self, Template},
 };
 use konklave_core::text::{set_ui_language, ui_language};
 use konklave_core::{
-    About, Access, AgentCommand, AgentEvent, AgentSpec, CallId, Choice, Effect, FileChange, ImageId, Lang,
+    About, Access, AgentCommand, AgentEvent, AgentSpec, CallId, Choice, Effect, Entry, FileChange, ImageId, Lang,
     McpServer, Millis, ModelInfo, PromptLang, Provider, RequestId, Room, ToolCall, human, prompt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -31,6 +33,9 @@ use tokio::task::AbortHandle;
 const LONGEST_DIFF: usize = 200_000;
 
 pub type Answer = oneshot::Sender<Result<String, String>>;
+
+/// Longer titles would only get in the way.
+const LONGEST_TITLE: usize = 120;
 
 /// Commands from the interface.
 #[derive(Debug, Deserialize)]
@@ -76,6 +81,15 @@ pub enum UiCommand {
         /// Key for its custom endpoint. Without one, the stored key for this address applies.
         #[serde(default)]
         key: Option<String>,
+        /// Another room than this one.
+        #[serde(default)]
+        room: Option<String>,
+        /// An earlier chat that it takes up.
+        #[serde(default)]
+        source: Option<Source>,
+        /// Opens another room without a window, only for tests.
+        #[serde(default)]
+        hidden: bool,
     },
     RemoveAgent {
         agent: String,
@@ -96,12 +110,53 @@ pub enum UiCommand {
     ResetTemplate {
         template: String,
     },
-    /// Removes chats from the program of this agent and looks for the remaining ones. The result arrives as a
-    /// `chats` event. With an empty list, it only looks.
-    Chats {
+    /// Looks for all rooms and for the chats of all programs. The results arrive as a `rooms` event and one `chats`
+    /// event per program.
+    ListChats,
+    /// What was said in a chat. Arrives as a `dialog` event.
+    ReadChat {
+        source: Source,
+    },
+    /// Removes chats of programs. The remaining ones arrive as `chats` events.
+    RemoveChats {
+        chats: Vec<ChatRef>,
+    },
+    /// Removes the dialog with an agent, the agent itself and the chat of its program.
+    RemoveColumn {
+        room: String,
         agent: String,
+    },
+    /// Gives a chat another title in Konklave. An empty one brings the original back.
+    RenameChat {
+        source: Source,
+        title: String,
+    },
+    /// Gives an earlier chat to an agent, as something to read. The end arrives as an `imported` event.
+    ImportChat {
         #[serde(default)]
-        remove: Vec<String>,
+        room: Option<String>,
+        agent: String,
+        source: Source,
+        /// Opens another room without a window, only for tests.
+        #[serde(default)]
+        hidden: bool,
+    },
+    /// Opens the room of a folder, or creates it. The result arrives as a `rooms` event.
+    OpenRoom {
+        path: String,
+        /// Programs of the first models, if the room is new.
+        #[serde(default)]
+        agents: Vec<String>,
+        /// Creates the folder if it does not exist.
+        #[serde(default)]
+        create: bool,
+        /// Without a window, only for tests.
+        #[serde(default)]
+        hidden: bool,
+    },
+    /// Removes what Konklave keeps of a room. The project stays.
+    RemoveRoom {
+        path: String,
     },
     /// Creates an MCP server or replaces the one with the same name.
     SetServer {
@@ -196,12 +251,27 @@ pub enum HubMessage {
         source: String,
         models: Result<Vec<ModelInfo>, String>,
     },
-    /// The chats that a program keeps of this project, and the first error when removing some.
+    /// The chats that a program keeps. `error`: why some could not be removed before.
     Chats {
-        agent: String,
         harness: String,
-        result: anyhow::Result<(Vec<Chat>, Option<String>)>,
+        result: Result<Vec<Chat>, String>,
+        error: Option<String>,
     },
+    Dialog {
+        source: Source,
+        result: Result<History, String>,
+    },
+    /// The chat for an order has been read.
+    Import {
+        order: Order,
+        history: Result<History, String>,
+    },
+    /// Something has changed in other rooms, or why it did not work.
+    Rooms {
+        error: Option<String>,
+    },
+    /// Another window may have left orders for this room.
+    Orders,
     Account {
         harness: String,
         news: AccountNews,
@@ -310,6 +380,11 @@ pub struct Hub {
     /// Who called, and where the answer goes.
     calls: HashMap<CallId, (String, oneshot::Sender<ToolAnswer>)>,
     closing: HashMap<String, Closing>,
+    /// Who leaves together with their dialog.
+    erasing: HashSet<String>,
+    rooms: Rooms,
+    /// Chats per program, as they were last found.
+    chats: BTreeMap<String, Vec<Chat>>,
     next_call: CallId,
     /// Open requests as they were last stored.
     pending: String,
@@ -342,6 +417,15 @@ fn entered_key(key: Option<String>) -> Result<Option<String>, String> {
     Ok(key)
 }
 
+/// What was said in a chat. `kept`: the entries, if the chat is from a room.
+async fn read(source: &Source, kept: Option<History>, places: &Places) -> Result<History, String> {
+    match (source, kept) {
+        (_, Some(history)) => Ok(history),
+        (Source::Program(chat), None) => dialog(chat, places).await.map_err(|e| format!("{e:#}")),
+        (Source::Column { .. }, None) => Err(human!("chat.unknown")),
+    }
+}
+
 fn now() -> Millis {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis)
 }
@@ -364,6 +448,7 @@ pub fn start(setup: Setup) -> Result<mpsc::UnboundedSender<HubMessage>> {
     room.set_default_languages(settings.prompt_language, settings.reply_language);
     set_ui_language(settings.ui_language());
     let endpoints = Endpoints::new(setup.data_dir.clone());
+    let rooms = Rooms::new(setup.data_dir.clone());
     let mut hub = Hub {
         room,
         store: setup.store,
@@ -391,6 +476,9 @@ pub fn start(setup: Setup) -> Result<mpsc::UnboundedSender<HubMessage>> {
         events,
         calls: HashMap::new(),
         closing: HashMap::new(),
+        erasing: HashSet::new(),
+        rooms,
+        chats: BTreeMap::new(),
         next_call: 0,
         pending: String::new(),
         ui: broadcast::channel(4096).0,
@@ -406,6 +494,7 @@ pub fn start(setup: Setup) -> Result<mpsc::UnboundedSender<HubMessage>> {
     hub.room.restore_pending(now(), hub.store.pending()?);
     hub.trees.tidy(&hub.room.trees_in_use());
     HARNESSES.iter().for_each(|harness| hub.discover(harness, None, None));
+    hub.take_orders();
     hub.apply();
     tokio::spawn(hub.run(rx, events_rx));
     Ok(tx)
@@ -487,18 +576,40 @@ impl Hub {
                     self.catalogs.insert(source, models);
                 }
             }
-            HubMessage::Chats { agent, harness, result } => {
-                let (chats, error) = result.unwrap_or_else(|e| (Vec::new(), Some(format!("{e:#}"))));
-                let chats: Vec<_> = chats
-                    .into_iter()
-                    .map(|chat| {
-                        let own = chat.own || self.store.is_own_chat(&harness, &chat.id).unwrap_or(false);
-                        json!({"id": chat.id, "title": chat.title, "updated_at": chat.updated_at, "own": own,
-                               "used_by": self.user_of(&chat.id)})
-                    })
-                    .collect();
-                self.publish(json!({"type": "chats", "agent": agent, "chats": chats, "error": error}));
+            HubMessage::Chats { harness, result, error } => {
+                let error = match result {
+                    Ok(chats) => {
+                        self.chats.insert(harness.clone(), chats);
+                        error
+                    }
+                    Err(e) => error.or(Some(e)),
+                };
+                self.publish_chats_of(&harness, error);
+                self.publish_rooms(None);
             }
+            HubMessage::Dialog { source, result } => {
+                let (history, error) = result.map_or_else(|e| (Vec::new(), Some(e)), |history| (history, None));
+                let (entries, older) = imports::newest(history);
+                let entries: Vec<_> =
+                    entries.iter().map(|(at, entry)| json!({"at": at, "entry": entry})).collect();
+                self.publish(json!({"type": "dialog", "source": source, "entries": entries, "older": older,
+                                    "error": error}));
+            }
+            HubMessage::Import { order, history } => {
+                let result = history.and_then(|history| self.import(order, history));
+                let (agent, error) = result.map_or_else(|e| (None, Some(e)), |agent| (Some(agent), None));
+                if let Some(error) = &error {
+                    tracing::warn!("Chat not imported: {error}");
+                }
+                self.publish(json!({"type": "imported", "agent": agent, "error": error}));
+                self.publish_rooms(None);
+                self.publish_chats();
+            }
+            HubMessage::Rooms { error } => {
+                self.publish_rooms(error);
+                self.publish_chats();
+            }
+            HubMessage::Orders => self.take_orders(),
             HubMessage::Account { harness, news } => self.account_news(&harness, news),
             HubMessage::Update { result, notify } => {
                 use crate::update::Check;
@@ -604,14 +715,87 @@ impl Hub {
                 self.room.resume(now(), agent.as_deref());
                 Ok(())
             }
-            UiCommand::AddAgent { spec, key } => {
+            UiCommand::AddAgent { spec, key, room, source, hidden } => {
                 let key = entered_key(key)?;
                 if let Some(provider) = spec.provider.clone().filter(|_| accepts_provider(&spec.harness)) {
                     provider.check(ui_language())?;
                     self.remember_endpoint(&provider, key.as_deref())?;
                 }
-                self.add(spec)?;
-                self.save_agents();
+                self.order(room, Order::Add { spec, source }, !hidden)
+            }
+            UiCommand::ImportChat { room, agent, source, hidden } => {
+                self.order(room, Order::Import { agent, source }, !hidden)
+            }
+            UiCommand::ListChats => {
+                self.publish_rooms(None);
+                let simulated = self.room.specs().iter().any(|s| s.harness == "sim");
+                HARNESSES
+                    .iter()
+                    .filter(|h| **h != "sim" || simulated)
+                    .for_each(|h| self.find_chats(h, Vec::new()));
+                Ok(())
+            }
+            UiCommand::ReadChat { source } => {
+                let (tx, places) = (self.messages.clone(), self.places());
+                let kept = self.kept(&source)?;
+                tokio::spawn(async move {
+                    let result = read(&source, kept, &places).await;
+                    let _ = tx.send(HubMessage::Dialog { source, result });
+                });
+                Ok(())
+            }
+            UiCommand::RemoveChats { chats } => {
+                for chat in &chats {
+                    if let Some((room, agent)) = self.user_of(&chat.harness, &chat.id)? {
+                        let name = if self.is_own(&room) { agent } else { format!("{agent} ({room})") };
+                        return Err(human!("chat.in_use", name = name));
+                    }
+                }
+                let mut programs: BTreeMap<String, Vec<ChatRef>> = BTreeMap::new();
+                chats.into_iter().for_each(|c| programs.entry(c.harness.clone()).or_default().push(c));
+                programs.into_iter().for_each(|(harness, chats)| self.find_chats(&harness, chats));
+                Ok(())
+            }
+            UiCommand::RemoveColumn { room, agent } => self.remove_column(&room, &agent),
+            UiCommand::RenameChat { source, title } => {
+                let title: String = title.trim().chars().take(LONGEST_TITLE).collect();
+                let saved = match &source {
+                    Source::Program(chat) => self.store.save_title(&chat.harness, &chat.id, &title),
+                    Source::Column { room, agent } => {
+                        self.store.save_title(COLUMN, &column_id(room, agent), &title)
+                    }
+                };
+                saved.map_err(|e| format!("{e:#}"))?;
+                self.publish_rooms(None);
+                self.publish_chats();
+                Ok(())
+            }
+            UiCommand::OpenRoom { path, agents, create, hidden } => {
+                let folder = typed_folder(&path).map_err(|e| e.to_string())?;
+                if create && let Err(e) = std::fs::create_dir_all(&folder) {
+                    return Err(human!("room.not_created", path = folder.display(), reason = e));
+                }
+                if !folder.is_dir() {
+                    return Err(human!("start.no_project", path = folder.display()));
+                }
+                if let Some(unknown) = agents.iter().find(|a| !HARNESSES.contains(&a.as_str())) {
+                    return Err(human!("harness.unknown", name = unknown, known = HARNESSES.join(", ")));
+                }
+                self.open_room(folder, agents, !hidden);
+                Ok(())
+            }
+            UiCommand::RemoveRoom { path } => {
+                if self.is_own(&path) {
+                    return Err(human!("room.current"));
+                }
+                if !self.store.rooms().map_err(|e| format!("{e:#}"))?.iter().any(|room| room.path == path) {
+                    return Err(human!("room.unknown"));
+                }
+                let (tx, rooms) = (self.messages.clone(), self.rooms.clone());
+                tokio::spawn(async move {
+                    let error = rooms.remove(Path::new(&path)).await.err().map(|e| format!("{e:#}"));
+                    let _ = tx.send(HubMessage::Rooms { error });
+                });
                 Ok(())
             }
             UiCommand::RemoveAgent { agent } => {
@@ -647,21 +831,6 @@ impl Hub {
                 let removed = self.endpoints.forget(&template);
                 removed.map_err(|e| human!("endpoint.not_saved", error = format!("{e:#}")))?;
                 self.publish(json!({"type": "templates", "templates": self.templates()}));
-                Ok(())
-            }
-            UiCommand::Chats { agent, remove } => {
-                let specs = self.room.specs();
-                let spec =
-                    specs.iter().find(|s| s.name == agent).ok_or_else(|| human!("agent.unknown", name = agent))?;
-                if let Some(name) = remove.iter().find_map(|id| self.user_of(id)) {
-                    return Err(human!("chat.in_use", name = name));
-                }
-                let (tx, cwd, harness) = (self.messages.clone(), self.cwd.clone(), spec.harness.clone());
-                let copies = self.trees.dir().to_owned();
-                tokio::spawn(async move {
-                    let result = chats(&harness, &cwd, &copies, &remove).await;
-                    let _ = tx.send(HubMessage::Chats { agent, harness, result });
-                });
                 Ok(())
             }
             UiCommand::SetServer { server } => self.set_server(server),
@@ -856,9 +1025,244 @@ impl Hub {
         self.launch(spec)
     }
 
-    /// The agent that continues this chat.
-    fn user_of(&self, chat: &str) -> Option<String> {
-        self.sessions.iter().find(|(_, id)| *id == chat).map(|(name, _)| name.clone())
+    /// Room and name of the agent that continues this chat.
+    fn user_of(&self, harness: &str, chat: &str) -> Result<Option<(String, String)>, String> {
+        let rooms = self.store.rooms().map_err(|e| format!("{e:#}"))?;
+        let found = rooms.into_iter().find_map(|room| {
+            let uses =
+                |c: &&Column| c.harness.as_deref() == Some(harness) && c.session_id.as_deref() == Some(chat);
+            let agent = room.columns.iter().find(uses)?.agent.clone();
+            Some((room.path, agent))
+        });
+        Ok(found)
+    }
+
+    fn places(&self) -> Places {
+        Places { cwd: self.cwd.clone(), rooms: self.rooms.folders() }
+    }
+
+    fn is_own(&self, room: &str) -> bool {
+        Path::new(room) == self.cwd
+    }
+
+    /// Looks for the chats of a program, after removing some.
+    fn find_chats(&self, harness: &str, remove: Vec<ChatRef>) {
+        let (tx, places, harness) = (self.messages.clone(), self.places(), harness.to_owned());
+        tokio::spawn(async move {
+            let removed = if remove.is_empty() { Ok(()) } else { remove_chats(&harness, &places, remove).await };
+            let result = chats(&harness, &places).await.map_err(|e| format!("{e:#}"));
+            let error = removed.err().map(|e| format!("{e:#}"));
+            let _ = tx.send(HubMessage::Chats { harness, result, error });
+        });
+    }
+
+    fn publish_rooms(&self, error: Option<String>) {
+        let (rooms, error) = match self.store.rooms() {
+            Ok(rooms) => (rooms, error),
+            Err(e) => (Vec::new(), error.or(Some(format!("{e:#}")))),
+        };
+        let rooms: Vec<_> = rooms
+            .into_iter()
+            .map(|room| {
+                let current = self.is_own(&room.path);
+                let runs = current || self.rooms.runs(Path::new(&room.path));
+                let exists = Path::new(&room.path).is_dir();
+                json!({"path": room.path, "columns": room.columns, "current": current, "runs": runs,
+                       "exists": exists})
+            })
+            .collect();
+        self.publish(json!({"type": "rooms", "rooms": rooms, "error": error}));
+    }
+
+    /// The chats found last, with what Konklave knows about them by now.
+    fn publish_chats(&self) {
+        self.chats.keys().for_each(|harness| self.publish_chats_of(harness, None));
+    }
+
+    fn publish_chats_of(&self, harness: &str, error: Option<String>) {
+        let titles = self.store.titles(harness).unwrap_or_default();
+        let own = self.store.own_chats(harness).unwrap_or_default();
+        let mut users = HashMap::new();
+        for room in self.store.rooms().unwrap_or_default() {
+            for column in room.columns.into_iter().filter(|c| c.harness.as_deref() == Some(harness)) {
+                if let Some(id) = column.session_id {
+                    users.insert(id, json!({"room": room.path, "agent": column.agent}));
+                }
+            }
+        }
+        let chat = |chat: &Chat| {
+            json!({"harness": harness, "id": chat.id, "project": chat.project, "updated_at": chat.updated_at,
+                   "title": titles.get(&chat.id).unwrap_or(&chat.title), "own": chat.own || own.contains(&chat.id),
+                   "used_by": users.get(&chat.id)})
+        };
+        let chats: Vec<_> = self.chats.get(harness).into_iter().flatten().map(chat).collect();
+        self.publish(json!({"type": "chats", "harness": harness, "chats": chats, "error": error}));
+    }
+
+    /// Starts a Konklave for the room, or asks the one that runs it for its window.
+    fn open_room(&self, room: PathBuf, agents: Vec<String>, window: bool) {
+        let (tx, rooms) = (self.messages.clone(), self.rooms.clone());
+        tokio::spawn(async move {
+            let error = rooms.open(&room, &agents, window).await.err().map(|e| format!("{e:#}"));
+            let _ = tx.send(HubMessage::Rooms { error });
+        });
+    }
+
+    /// Carries something out in this room, or leaves it for another one and opens that.
+    fn order(&mut self, room: Option<String>, order: Order, window: bool) -> Result<(), String> {
+        let Some(room) = room.filter(|room| !self.is_own(room)) else { return self.perform(order) };
+        if !self.store.rooms().map_err(|e| format!("{e:#}"))?.iter().any(|known| known.path == room) {
+            return Err(human!("room.unknown"));
+        }
+        let saved = serde_json::to_string(&order).map_err(anyhow::Error::from);
+        saved.and_then(|text| self.store.save_order(&room, &text)).map_err(|e| format!("{e:#}"))?;
+        // Its window is the place where the human sees what became of it.
+        self.open_room(room.into(), Vec::new(), window);
+        Ok(())
+    }
+
+    /// What the windows of other rooms have left for this one.
+    fn take_orders(&mut self) {
+        for text in self.store.take_orders().unwrap_or_default() {
+            let order = serde_json::from_str(&text).map_err(|e| e.to_string());
+            if let Err(e) = order.and_then(|order| self.perform(order)) {
+                tracing::error!("Order from another room not carried out: {e}");
+                self.publish(json!({"type": "imported", "agent": null, "error": e}));
+            }
+        }
+    }
+
+    fn perform(&mut self, order: Order) -> Result<(), String> {
+        let source = match &order {
+            Order::Add { source: Some(source), .. } | Order::Import { source, .. } => source.clone(),
+            Order::Add { spec, source: None } => {
+                self.add(spec.clone())?;
+                self.save_agents();
+                return Ok(());
+            }
+        };
+        let (tx, places, kept) = (self.messages.clone(), self.places(), self.kept(&source)?);
+        tokio::spawn(async move {
+            let history = read(&source, kept, &places).await;
+            let _ = tx.send(HubMessage::Import { order, history });
+        });
+        Ok(())
+    }
+
+    /// The entries of a dialog in a room. `None` for a chat that a program keeps.
+    fn kept(&self, source: &Source) -> Result<Option<History>, String> {
+        let Source::Column { room, agent } = source else { return Ok(None) };
+        let records = self.store.records_in(room).map_err(|e| format!("{e:#}"))?;
+        let of_agent = records.into_iter().filter(|r| r.agent == *agent);
+        Ok(Some(of_agent.map(|r| (r.at, r.entry)).collect()))
+    }
+
+    /// The title and program of a chat, as the human knows them.
+    fn title_of(&self, source: &Source) -> (String, String) {
+        match source {
+            Source::Program(chat) => {
+                let given = self.store.titles(&chat.harness).unwrap_or_default().remove(&chat.id);
+                let found = || self.chats.get(&chat.harness)?.iter().find(|c| c.id == chat.id);
+                let title = given.or_else(|| Some(found()?.title.clone())).unwrap_or_default();
+                (title, chat.harness.clone())
+            }
+            Source::Column { room, agent } => {
+                let given = self.store.titles(COLUMN).unwrap_or_default().remove(&column_id(room, agent));
+                let folder = Path::new(room).file_name().unwrap_or_default().to_string_lossy().into_owned();
+                (given.unwrap_or_else(|| agent.clone()), folder)
+            }
+        }
+    }
+
+    /// Gives an earlier chat to an agent. A new agent of the same program in the same folder continues it. Everybody
+    /// else gets it as a file to read.
+    fn import(&mut self, order: Order, history: History) -> Result<String, String> {
+        let (title, program) = self.title_of(match &order {
+            Order::Add { source: Some(source), .. } | Order::Import { source, .. } => source,
+            Order::Add { .. } => return Err(human!("chat.unknown")),
+        });
+        let (name, source, new) = match order {
+            Order::Import { agent, source } => (agent, source, false),
+            Order::Add { spec, source } => {
+                let name = spec.name.clone();
+                // Otherwise a running agent of the same name would get the session.
+                if self.room.names().contains(&name) {
+                    return Err(human!("agent.exists", name = name));
+                }
+                let source = source.ok_or_else(|| human!("chat.unknown"))?;
+                let session = match &source {
+                    Source::Program(chat) if continues(chat, &spec.harness, &self.cwd, self.trees.dir()) => {
+                        // Two agents with the same session would overwrite each other.
+                        self.user_of(&chat.harness, &chat.id)?.is_none().then(|| chat.id.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(id) = &session {
+                    self.sessions.insert(name.clone(), id.clone());
+                }
+                if let Err(e) = self.add(spec) {
+                    self.sessions.remove(&name);
+                    return Err(e);
+                }
+                self.save_agents();
+                if let Some(id) = session {
+                    self.store.save_session(&name, Some(&id)).map_err(|e| format!("{e:#}"))?;
+                    self.room.import(now(), &name, imports::newest(history).0, None)?;
+                    return Ok(name);
+                }
+                (name, source, true)
+            }
+        };
+        let id = match &source {
+            Source::Program(chat) => chat.id.clone(),
+            Source::Column { room, .. } => crate::room_folder(Path::new(room)),
+        };
+        let lang = self.room.prompt_language(&name);
+        let file = imports::hand_over(self.images.shared(), lang, &title, &id, &history);
+        let file = file.map_err(|e| format!("{e:#}"))?;
+        // Into a running dialog goes only the hint. Otherwise two conversations would be mixed up in one column.
+        let mut entries = if new { imports::newest(history).0 } else { Vec::new() };
+        let at = entries.last().map_or_else(now, |(at, _)| *at);
+        entries.push((at, Entry::Note { text: human!("chat.imported", title = title, program = program) }));
+        self.room.import(now(), &name, entries, Some(&file.to_string_lossy()))?;
+        Ok(name)
+    }
+
+    fn remove_column(&mut self, room: &str, agent: &str) -> Result<(), String> {
+        let rooms = self.store.rooms().map_err(|e| format!("{e:#}"))?;
+        let known = rooms.into_iter().find(|known| known.path == room).ok_or_else(|| human!("room.unknown"))?;
+        let column = known.columns.into_iter().find(|c| c.agent == agent).ok_or_else(|| human!("chat.unknown"))?;
+        if !self.is_own(room) {
+            self.rooms.remove_column(Path::new(room), agent).map_err(|e| format!("{e:#}"))?;
+            self.remove_session(column.harness, column.session_id, room.into());
+            self.publish_rooms(None);
+        } else if self.room.names().iter().any(|name| name == agent) {
+            // It goes on once its program is gone.
+            self.erasing.insert(agent.to_owned());
+            self.close(agent, true);
+        } else {
+            self.erase(agent);
+        }
+        Ok(())
+    }
+
+    /// Forgets the dialog of somebody who has left this room.
+    fn erase(&mut self, agent: &str) {
+        self.room.erase(agent);
+        if let Err(e) = self.store.remove_records(agent) {
+            tracing::error!("Dialog not removed: {e:#}");
+        }
+        self.publish(self.snapshot());
+        self.publish_rooms(None);
+    }
+
+    /// Removes the chat of somebody who is gone, unless somebody else works with it.
+    fn remove_session(&self, harness: Option<String>, session: Option<String>, project: PathBuf) {
+        let Some((harness, id)) = harness.zip(session) else { return };
+        if self.user_of(&harness, &id).is_ok_and(|user| user.is_none()) {
+            let project = project.to_string_lossy().into_owned();
+            self.find_chats(&harness.clone(), vec![ChatRef { harness, id, project }]);
+        }
     }
 
     /// Asks for models in the background. Without a `key`, the stored one applies.
@@ -986,11 +1390,16 @@ impl Hub {
     fn closed(&mut self, name: &str) {
         let Some(Closing { leaves, .. }) = self.closing.remove(name) else { return };
         if leaves {
+            let harness = self.room.specs().into_iter().find(|s| s.name == name).map(|s| s.harness);
             self.room.remove_agent(now(), name);
-            self.sessions.remove(name);
+            let session = self.sessions.remove(name);
             self.save_agents();
             self.save_relations();
             self.save_writer();
+            if self.erasing.remove(name) {
+                self.erase(name);
+                self.remove_session(harness, session, self.cwd.clone());
+            }
         } else if let Some(Err(e)) = self.room.restarted(now(), name).map(|spec| self.launch(spec)) {
             tracing::error!("{name} not restarted: {e}");
         }

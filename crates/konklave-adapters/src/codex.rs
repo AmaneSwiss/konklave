@@ -1,6 +1,7 @@
 //! Codex through `codex app-server`: JSON-RPC in lines, one thread per agent.
 
-use crate::chats::{Chat, title_of};
+use crate::chats::{Chat, ChatRef, title_of};
+use crate::history::{History, Reader};
 use crate::images::Images;
 use crate::platform::program;
 use crate::process::JsonProcess;
@@ -77,16 +78,16 @@ pub async fn catalog(cwd: &Path) -> Result<Vec<ModelInfo>> {
     Ok(models.into_iter().filter(|m| !m.hidden).map(|m| m.info).collect())
 }
 
-/// Chats of a project. Codex also removes the threads of the sub-agents that a chat has started.
-pub async fn chats(cwd: &Path, remove: &[String]) -> Result<(Vec<Chat>, Option<String>)> {
+/// Chats of all projects.
+pub async fn chats(cwd: &Path) -> Result<Vec<Chat>> {
     let mut process = open(cwd)?;
     let early = &mut Vec::new();
     hello(&mut process, early).await?;
-    let (mut found, mut error) = (Vec::new(), None);
+    let mut found = Vec::new();
     let mut cursor = Value::Null;
-    for page in 0..20 {
+    for page in 0..50 {
         // Without `modelProviders`, chats with another provider would be missing.
-        let params = json!({"cwd": cwd, "limit": 100, "modelProviders": [], "cursor": cursor});
+        let params = json!({"limit": 100, "modelProviders": [], "cursor": cursor});
         let result = request(&mut process, early, 10 + page, "thread/list", params).await?;
         found.extend(result["data"].as_array().into_iter().flatten().map(chat));
         cursor = result["nextCursor"].clone();
@@ -94,15 +95,60 @@ pub async fn chats(cwd: &Path, remove: &[String]) -> Result<(Vec<Chat>, Option<S
             break;
         }
     }
-    // Only what belongs to this project.
-    for (id, chat) in (100..).zip(found.clone().iter().filter(|c| remove.contains(&c.id))) {
-        match request(&mut process, early, id, "thread/delete", json!({"threadId": chat.id})).await {
-            Ok(_) => found.retain(|c| c.id != chat.id),
-            Err(e) => drop(error.get_or_insert(format!("{e:#}"))),
-        }
+    process.shutdown().await;
+    Ok(found)
+}
+
+/// Codex also removes the threads of the sub-agents that a chat has started.
+pub async fn remove_chats(cwd: &Path, chats: &[ChatRef]) -> Result<()> {
+    let mut process = open(cwd)?;
+    let early = &mut Vec::new();
+    hello(&mut process, early).await?;
+    let mut result = Ok(());
+    for (id, chat) in (10..).zip(chats) {
+        let removed = request(&mut process, early, id, "thread/delete", json!({"threadId": chat.id})).await;
+        result = result.and(removed.map(drop));
     }
     process.shutdown().await;
-    Ok((found, error))
+    result
+}
+
+pub async fn dialog(cwd: &Path, id: &str) -> Result<History> {
+    let mut process = open(cwd)?;
+    let early = &mut Vec::new();
+    hello(&mut process, early).await?;
+    let params = json!({"threadId": id, "includeTurns": true});
+    let result = request(&mut process, early, 10, "thread/read", params).await;
+    process.shutdown().await;
+    Ok(history(&result?["thread"]))
+}
+
+fn history(thread: &Value) -> History {
+    let mut reader = Reader::default();
+    for turn in thread["turns"].as_array().into_iter().flatten() {
+        let begun = turn["startedAt"].as_u64().map(|seconds| seconds * 1000);
+        for item in turn["items"].as_array().into_iter().flatten() {
+            let at = item["startedAtMs"].as_u64().or(begun);
+            match item["type"].as_str().unwrap_or_default() {
+                "userMessage" => {
+                    let parts = item["content"].as_array().into_iter().flatten();
+                    let texts: Vec<_> = parts.filter_map(|part| part["text"].as_str()).collect();
+                    reader.human(at, &texts.join("\n"));
+                }
+                "agentMessage" => reader.message(at, &string(&item["text"])),
+                _ => {
+                    if let Some((name, detail)) = tool(item) {
+                        let id = string(&item["id"]);
+                        reader.tool(at, &id, &name, &detail);
+                        // Some tools have no status. They are done once they are in the history.
+                        let worked = item["status"].as_str().is_none_or(|status| status == "completed");
+                        reader.result(&id, worked, &output(item));
+                    }
+                }
+            }
+        }
+    }
+    reader.finish()
 }
 
 fn chat(thread: &Value) -> Chat {
@@ -112,6 +158,7 @@ fn chat(thread: &Value) -> Chat {
         title: text("name").map_or_else(|| title_of(text("preview").unwrap_or_default()), str::to_owned),
         updated_at: thread["updatedAt"].as_u64().unwrap_or(0) * 1000,
         own: thread["originator"] == "konklave",
+        project: string(&thread["cwd"]),
     }
 }
 
@@ -1043,6 +1090,25 @@ mod tests {
         let answer = s.command(AgentCommand::AnswerApproval { id: "7".into(), allow: false }).unwrap();
         assert_eq!(answer, json!({"id": 7, "result": {"decision": "decline"}}));
         assert_eq!(notify(&mut s, "serverRequest/resolved", json!({"requestId": 7})), []);
+    }
+
+    #[test]
+    fn a_kept_thread_becomes_a_dialog() {
+        let thread = json!({"turns": [{"startedAt": 3, "items": [
+            {"type": "userMessage", "content": [{"type": "text", "text": "Go"}, {"type": "localImage", "path": "x"}]},
+            {"type": "reasoning", "summary": []},
+            {"type": "commandExecution", "id": "c", "command": "ls", "status": "failed", "aggregatedOutput": "no",
+             "startedAtMs": 3500},
+            {"type": "agentMessage", "text": "Done"}]}]});
+        let told: Vec<_> = history(&thread)
+            .into_iter()
+            .map(|(at, entry)| {
+                let value = serde_json::to_value(entry).unwrap();
+                (at, value["text"].as_str().or(value["output"].as_str()).unwrap().to_owned(), value["ok"].clone())
+            })
+            .collect();
+        let expected = [(3000, "Go", Value::Null), (3500, "no", json!(false)), (3000, "Done", Value::Null)];
+        assert_eq!(told, expected.map(|(at, text, ok)| (at, text.to_owned(), ok)));
     }
 
     #[test]

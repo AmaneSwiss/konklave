@@ -1,16 +1,19 @@
-//! The conversations that a program keeps of a project, and removing single ones on request of the human.
+//! The conversations that the programs keep, of every project: listing them, reading one, and removing single ones on
+//! request of the human.
 //!
-//! Codex does both itself. Claude Code and the Abacus CLI have no command for it, so their files are read and
-//! removed here. That is the only place where Konklave touches files of the programs.
+//! Codex, opencode and Antigravity do that themselves. Claude Code and the Abacus CLI have no command for it, so their
+//! files are read and removed here. That is the only place where Konklave touches files of the programs. Renaming
+//! is not among it: a title that the human gives stays in Konklave.
 
-use crate::platform::real_path;
-use crate::{acp, codex, sim, unknown};
+use crate::history::{self, History};
+use crate::platform::{find, real_path};
+use crate::{abacus, acp, antigravity, claude, codex, sim, unknown};
 use anyhow::{Context, Result, bail};
 use konklave_core::{Millis, human};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -24,32 +27,138 @@ pub struct Chat {
     pub updated_at: Millis,
     /// Started by Konklave, as far as the program itself knows.
     pub own: bool,
+    /// Folder in which the program was running.
+    pub project: String,
 }
 
-/// Removes the given chats and returns those that are left, the newest first, with the first error.
-///
-/// `copies`: folder that holds the own copies of the project, as in [`Launch`](crate::Launch).
-pub async fn chats(
-    harness: &str,
-    cwd: &Path,
-    copies: &Path,
-    remove: &[String],
-) -> Result<(Vec<Chat>, Option<String>)> {
+/// Names a chat of a program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRef {
+    pub harness: String,
+    pub id: String,
+    pub project: String,
+}
+
+/// Where to look.
+#[derive(Clone, Debug)]
+pub struct Places {
+    /// Project of the room that asks.
+    pub cwd: PathBuf,
+    /// Folder with the folders of all rooms. Antigravity keeps its chats there.
+    pub rooms: PathBuf,
+}
+
+/// All chats of a program, the newest first. Nothing if the program is not installed.
+pub async fn chats(harness: &str, places: &Places) -> Result<Vec<Chat>> {
     let work = async {
         match harness {
-            "codex" => codex::chats(cwd, remove).await,
-            "antigravity" => acp::chats(acp::Agent::Antigravity, cwd, copies, remove).await,
-            "opencode" => acp::chats(acp::Agent::Opencode, cwd, copies, remove).await,
-            "sim" => Ok((sim::chats(remove), None)),
-            "claude" => on_disk(&Claude(home("CLAUDE_CONFIG_DIR", ".claude")?), cwd, remove),
-            "abacus" => on_disk(&Abacus(home("", ".abacusai")?), cwd, remove),
+            "codex" if find("codex").is_some() => codex::chats(&places.cwd).await,
+            "antigravity" if find(antigravity::PROGRAM).is_some() => acp::chats(places).await,
+            "opencode" if find("opencode").is_some() => acp::chats_of_opencode(places).await,
+            "codex" | "antigravity" | "opencode" => Ok(Vec::new()),
+            "sim" => Ok(sim::chats(&places.cwd)),
+            "claude" => in_background(|| Ok(on_disk(&Claude::new()?))).await,
+            "abacus" => in_background(|| Ok(on_disk(&Abacus::new()?))).await,
             other => bail!(unknown(other)),
         }
     };
-    let (mut chats, error) =
-        tokio::time::timeout(Duration::from_secs(60), work).await.with_context(|| human!("chat.timeout"))??;
+    let mut chats = in_time(work).await?;
     chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated_at));
-    Ok((chats, error))
+    Ok(chats)
+}
+
+/// Removes chats of one program. Whatever fails does not keep the others, the first error comes back.
+pub async fn remove_chats(harness: &str, places: &Places, chats: Vec<ChatRef>) -> Result<()> {
+    if chats.iter().any(|chat| !is_id(&chat.id)) {
+        bail!(human!("chat.unknown"));
+    }
+    let work = async {
+        match harness {
+            "codex" => codex::remove_chats(&places.cwd, &chats).await,
+            "antigravity" | "opencode" => {
+                let mut result = Ok(());
+                for chat in &chats {
+                    result = result.and(match harness {
+                        "opencode" => acp::delete_opencode(&places.cwd, &chat.id).await,
+                        _ => antigravity::remove_chat(&chat.id, &places.rooms).await,
+                    });
+                }
+                result
+            }
+            "sim" => sim::remove_chats(&chats),
+            "claude" => in_background(move || remove_files(&Claude::new()?, &chats)).await,
+            "abacus" => in_background(move || remove_files(&Abacus::new()?, &chats)).await,
+            other => bail!(unknown(other)),
+        }
+    };
+    in_time(work).await
+}
+
+/// What was said in a chat.
+pub async fn dialog(chat: &ChatRef, places: &Places) -> Result<History> {
+    if !is_id(&chat.id) {
+        bail!(human!("chat.unknown"));
+    }
+    let (chat, places) = (chat.clone(), places.clone());
+    let work = async {
+        match chat.harness.as_str() {
+            "codex" => codex::dialog(&places.cwd, &chat.id).await,
+            "opencode" => acp::dialog_of_opencode(&places, &chat.id).await,
+            "sim" => Ok(sim::dialog()),
+            "claude" => {
+                in_background(move || {
+                    let file = file_of(&Claude::new()?, &chat)?;
+                    Ok(history::claude(lines(&file)?, claude::describe))
+                })
+                .await
+            }
+            "abacus" => {
+                in_background(move || {
+                    let messages = file_of(&Abacus::new()?, &chat)?.with_extension("").join("messages.jsonl");
+                    Ok(history::abacus(lines(&messages)?, abacus::describe))
+                })
+                .await
+            }
+            "antigravity" => {
+                in_background(move || {
+                    let file = antigravity::transcript(&chat.id, &places.rooms);
+                    Ok(history::antigravity(lines(&file.with_context(|| human!("chat.unknown"))?)?))
+                })
+                .await
+            }
+            other => bail!(unknown(other)),
+        }
+    };
+    in_time(work).await
+}
+
+/// Can `harness` take up this chat again in `cwd`? All programs bind a chat to the folder it was started in.
+/// `copies`: as in [`Launch`](crate::Launch).
+pub fn continues(chat: &ChatRef, harness: &str, cwd: &Path, copies: &Path) -> bool {
+    chat.harness == harness
+        && real_path(Path::new(&chat.project)).is_ok_and(|project| real_path(cwd).is_ok_and(|cwd| cwd == project))
+        && (harness != "antigravity" || antigravity::holds(&acp::home(copies), &chat.id))
+}
+
+/// Ids become file names and arguments of a command line.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+}
+
+async fn in_time<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(Duration::from_secs(120), work).await.with_context(|| human!("chat.timeout"))?
+}
+
+/// Histories can be large, and the hub should not wait for the disk.
+async fn in_background<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+
+/// The lines of a file that are JSON. One that is still being written is skipped.
+fn lines(file: &Path) -> Result<impl Iterator<Item = Value> + use<>> {
+    let file = File::open(file).with_context(|| human!("chat.unknown"))?;
+    let lines = BufReader::new(file).split(b'\n').map_while(|line| line.ok());
+    Ok(lines.filter_map(|line| serde_json::from_slice(&line).ok()))
 }
 
 fn home(variable: &str, folder: &str) -> Result<PathBuf> {
@@ -63,6 +172,8 @@ fn home(variable: &str, folder: &str) -> Result<PathBuf> {
 /// How a program stores its chats: one main file each, named after the chat, in a folder per project.
 trait Layout {
     const EXTENSION: &str;
+    /// Contains one folder per project.
+    fn projects(&self) -> PathBuf;
     fn folder(&self, project: &str) -> PathBuf;
     /// Title and project of a chat. `None` if the file is something else.
     fn read(&self, file: &Path) -> Option<(String, String)>;
@@ -70,37 +181,46 @@ trait Layout {
     fn companions(&self, folder: &Path, id: &str) -> Vec<PathBuf>;
 }
 
-fn on_disk<L: Layout>(layout: &L, cwd: &Path, remove: &[String]) -> Result<(Vec<Chat>, Option<String>)> {
-    let project = real_path(cwd)?.to_string_lossy().into_owned();
-    let folder = layout.folder(&project);
-    let mut chats = Vec::new();
-    let mut error = None;
-    let Ok(entries) = fs::read_dir(&folder) else { return Ok((chats, None)) };
-    for file in entries.filter_map(|e| Some(e.ok()?.path())) {
-        let id = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        if file.extension().is_none_or(|e| e != L::EXTENSION) || id.is_empty() {
-            continue;
+fn on_disk<L: Layout>(layout: &L) -> Vec<Chat> {
+    let folders = fs::read_dir(layout.projects()).into_iter().flatten().flatten();
+    let files = folders.filter_map(|folder| fs::read_dir(folder.path()).ok()).flatten().flatten();
+    let chat = |file: PathBuf| {
+        let id = file.file_stem()?.to_str()?.to_owned();
+        if file.extension().is_none_or(|e| e != L::EXTENSION) || !is_id(&id) {
+            return None;
         }
-        // Different projects can end up in the same folder, because special characters are lost in its name.
-        let Some((title, _)) = layout.read(&file).filter(|(_, of)| *of == project) else { continue };
-        if remove.iter().any(|r| r == id) {
-            // The main file goes last. If something fails before, the chat stays visible and can be tried again.
-            let mut parts = layout.companions(&folder, id).into_iter().chain([file.clone()]);
-            match parts.try_for_each(|part| delete(&part)) {
-                Ok(()) => continue,
-                Err(e) => drop(error.get_or_insert(e.to_string())),
-            }
-        }
+        let (title, project) = layout.read(&file)?;
         let changed = fs::metadata(&file).and_then(|m| m.modified()).ok();
         let updated_at =
             changed.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as Millis);
-        chats.push(Chat { id: id.to_owned(), title, updated_at, own: false });
+        Some(Chat { id, title, updated_at, own: false, project })
+    };
+    files.filter_map(|file| chat(file.path())).collect()
+}
+
+/// The main file of a chat. Different projects can end up in the same folder, because special characters are lost in
+/// its name. So the file itself has to name the project.
+fn file_of<L: Layout>(layout: &L, chat: &ChatRef) -> Result<PathBuf> {
+    let file = layout.folder(&chat.project).join(format!("{}.{}", chat.id, L::EXTENSION));
+    let right = layout.read(&file).is_some_and(|(_, project)| project == chat.project);
+    right.then_some(file).with_context(|| human!("chat.unknown"))
+}
+
+fn remove_files<L: Layout>(layout: &L, chats: &[ChatRef]) -> Result<()> {
+    let mut result = Ok(());
+    for chat in chats {
+        result = result.and(file_of(layout, chat).and_then(|file| {
+            // The main file goes last. If something fails before, the chat stays visible and can be tried again.
+            let folder = file.parent().unwrap_or(&file).to_owned();
+            let mut parts = layout.companions(&folder, &chat.id).into_iter().chain([file]);
+            Ok(parts.try_for_each(|part| delete(&part))?)
+        }));
     }
-    Ok((chats, error))
+    result
 }
 
 /// Links are removed themselves, never what they point to.
-fn delete(path: &Path) -> std::io::Result<()> {
+pub(crate) fn delete(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -111,12 +231,22 @@ fn delete(path: &Path) -> std::io::Result<()> {
 
 struct Claude(PathBuf);
 
+impl Claude {
+    fn new() -> Result<Self> {
+        Ok(Claude(home("CLAUDE_CONFIG_DIR", ".claude")?))
+    }
+}
+
 impl Layout for Claude {
     const EXTENSION: &str = "jsonl";
 
+    fn projects(&self) -> PathBuf {
+        self.0.join("projects")
+    }
+
     fn folder(&self, project: &str) -> PathBuf {
         let name: String = project.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        self.0.join("projects").join(name)
+        self.projects().join(name)
     }
 
     fn read(&self, file: &Path) -> Option<(String, String)> {
@@ -145,11 +275,21 @@ impl Layout for Claude {
 
 struct Abacus(PathBuf);
 
+impl Abacus {
+    fn new() -> Result<Self> {
+        Ok(Abacus(home("", ".abacusai")?))
+    }
+}
+
 impl Layout for Abacus {
     const EXTENSION: &str = "json";
 
+    fn projects(&self) -> PathBuf {
+        self.0.join("projects")
+    }
+
     fn folder(&self, project: &str) -> PathBuf {
-        self.0.join("projects").join(project.replace(['/', '\\', ':'], "-"))
+        self.projects().join(project.replace(['/', '\\', ':'], "-"))
     }
 
     fn read(&self, file: &Path) -> Option<(String, String)> {
@@ -221,6 +361,10 @@ mod tests {
         all
     }
 
+    fn named(id: &str, project: &str) -> ChatRef {
+        ChatRef { harness: "x".into(), id: id.into(), project: project.into() }
+    }
+
     #[test]
     fn only_the_chosen_chat_of_claude_disappears() {
         let place = Place::new("claude");
@@ -243,16 +387,44 @@ mod tests {
         place.write(&folder.join("a"), "subagent.jsonl", &[]);
         place.write(&folder.join("memory"), "MEMORY.md", &[]);
 
-        let (chats, error) = on_disk(&claude, &place.1, &[]).unwrap();
-        let mut titles: Vec<_> = chats.iter().map(|c| (&*c.id, &*c.title)).collect();
+        let chats = on_disk(&claude);
+        let mut titles: Vec<_> = chats.iter().map(|c| (&*c.id, &*c.title, c.project == project)).collect();
         titles.sort_unstable();
-        assert_eq!((titles, error), (vec![("a", "New"), ("b", "Only the question")], None));
+        assert_eq!(titles, [("a", "New", true), ("b", "Only the question", true), ("foreign", "x", false)]);
         assert!(chats.iter().all(|c| c.updated_at > 0));
 
-        let remove = ["a", "foreign", "memory", "../a", ""].map(str::to_owned);
-        let (left, error) = on_disk(&claude, &place.1, &remove).unwrap();
-        assert_eq!((left.len(), &*left[0].id, error), (1, "b", None));
+        // One that does not belong to the project it was named with stays, and the others go anyway.
+        let remove = [named("foreign", &project), named("a", &project), named("memory", &project)];
+        assert!(remove_files(&claude, &remove).is_err());
         assert_eq!(names(&folder), ["b.jsonl", "foreign.jsonl", "memory"]);
+        assert!(file_of(&claude, &named("b", &project)).is_ok());
+    }
+
+    #[test]
+    fn an_id_never_leaves_the_folder_or_becomes_an_option() {
+        for good in ["a", "01a26d83-dc12-7cd2-8c8b-67f4c0659552", "ses_4b1x"] {
+            assert!(is_id(good), "{good}");
+        }
+        for bad in ["", "../a", "a/b", "--all", "a.b", "a b"] {
+            assert!(!is_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_chat_is_only_continued_by_its_program_in_its_folder() {
+        let place = Place::new("continues");
+        let here = place.1.to_string_lossy().into_owned();
+        let chat = |harness: &str, project: &str| ChatRef { harness: harness.into(), ..named("a", project) };
+        let continued =
+            |chat: &ChatRef, harness: &str| continues(chat, harness, &place.1, &place.0.join("worktrees"));
+        assert!(continued(&chat("claude", &here), "claude"));
+        assert!(!continued(&chat("claude", &here), "codex"));
+        assert!(!continued(&chat("claude", "/"), "claude"));
+        // In the folder of the human, Antigravity would not find it again.
+        assert!(!continued(&chat("antigravity", &here), "antigravity"));
+        fs::create_dir_all(place.0.join("antigravity/antigravity-cli/conversations")).unwrap();
+        fs::write(place.0.join("antigravity/antigravity-cli/conversations/a.db"), "").unwrap();
+        assert!(continued(&chat("antigravity", &here), "antigravity"));
     }
 
     #[test]
@@ -275,7 +447,7 @@ mod tests {
             "a.jsonl",
             &[start, title("Beginning"), filler.clone(), filler, title("End")],
         );
-        assert_eq!(on_disk(&claude, &place.1, &[]).unwrap().0[0].title, "End");
+        assert_eq!(on_disk(&claude)[0].title, "End");
     }
 
     #[test]
@@ -289,9 +461,9 @@ mod tests {
             place.write(&folder, &format!("{id}.json.flock"), &[]);
             place.write(&folder.join(id), "messages.jsonl", &[]);
         }
-        let (left, _) = on_disk(&abacus, &place.1, &["a".into()]).unwrap();
-        assert_eq!(left[0].title, "b");
+        remove_files(&abacus, &[named("a", &project)]).unwrap();
+        let left = on_disk(&abacus);
+        assert_eq!((left.len(), &*left[0].title, &*left[0].project), (1, "b", &*project));
         assert_eq!(names(&folder), ["b", "b.json", "b.json.flock"]);
-        assert_eq!(on_disk(&abacus, &place.0.parent().unwrap().join("my project.x"), &[]).unwrap().0.len(), 1);
     }
 }

@@ -2,8 +2,10 @@
 
 use crate::settings::Settings;
 use anyhow::Result;
-use konklave_core::{AgentSpec, McpServer, Pending, Record, Relations};
+use konklave_core::{AgentSpec, McpServer, Millis, Pending, Record, Relations};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -19,6 +21,8 @@ CREATE TABLE IF NOT EXISTS records (
     at INTEGER NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (room, seq)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS chats (harness TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (harness, id));
+CREATE TABLE IF NOT EXISTS titles (kind TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY (kind, id));
+CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, room TEXT NOT NULL, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
 ";
 
@@ -29,6 +33,27 @@ const ADDED: [(&str, &str, &str); 2] =
 pub struct Store {
     db: Connection,
     room: String,
+}
+
+/// A room as the list of all rooms shows it.
+#[derive(Debug, Serialize)]
+pub struct RoomInfo {
+    pub path: String,
+    pub columns: Vec<Column>,
+}
+
+/// The dialog with one agent. It stays when the agent leaves the room.
+#[derive(Debug, Default, Serialize)]
+pub struct Column {
+    pub agent: String,
+    /// Missing if the agent has left.
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+    pub entries: u64,
+    pub updated_at: Millis,
+    /// Given by the human.
+    pub title: Option<String>,
 }
 
 /// A stored agent and the session of its harness.
@@ -172,17 +197,22 @@ impl Store {
         Ok(())
     }
 
-    pub fn is_own_chat(&self, harness: &str, id: &str) -> Result<bool> {
-        let sql = "SELECT count(*) FROM chats WHERE harness = ?1 AND id = ?2";
-        Ok(self.db.query_row(sql, [harness, id], |r| r.get::<_, i64>(0))? > 0)
+    /// Ids of the chats that Konklave started.
+    pub fn own_chats(&self, harness: &str) -> Result<HashSet<String>> {
+        let mut query = self.db.prepare("SELECT id FROM chats WHERE harness = ?1")?;
+        let rows = query.query_map([harness], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn records(&self) -> Result<Vec<Record>> {
+        self.records_in(&self.room)
+    }
+
+    pub fn records_in(&self, room: &str) -> Result<Vec<Record>> {
         let sql = "SELECT seq, agent, turn, at, entry FROM records WHERE room = ?1 ORDER BY seq";
         let mut query = self.db.prepare(sql)?;
-        let rows = query.query_map([&self.room], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?))
-        })?;
+        let rows = query
+            .query_map([room], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?)))?;
         rows.map(|row| {
             let (seq, agent, turn, at, entry) = row?;
             Ok(Record { seq, agent, turn, at, entry: serde_json::from_str(&entry)? })
@@ -205,4 +235,102 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// All rooms with the dialogs in them.
+    pub fn rooms(&self) -> Result<Vec<RoomInfo>> {
+        let mut rooms: BTreeMap<String, BTreeMap<String, Column>> = BTreeMap::new();
+        for row in self.db.prepare("SELECT path FROM rooms")?.query_map([], |r| r.get(0))? {
+            rooms.insert(row?, BTreeMap::new());
+        }
+        let sql = "SELECT room, agent, count(*), max(at) FROM records GROUP BY room, agent";
+        let mut query = self.db.prepare(sql)?;
+        let rows = query.query_map([], |r| {
+            let column =
+                Column { agent: r.get(1)?, entries: r.get(2)?, updated_at: r.get(3)?, ..Column::default() };
+            Ok((r.get::<_, String>(0)?, column))
+        })?;
+        for row in rows {
+            let (room, column) = row?;
+            rooms.entry(room).or_default().insert(column.agent.clone(), column);
+        }
+        let mut query = self.db.prepare("SELECT room, name, spec, session_id FROM agents")?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?)))?;
+        for row in rows {
+            let (room, agent, spec, session_id): (String, String, _, _) = row?;
+            let spec: AgentSpec = serde_json::from_str(&spec)?;
+            let column = rooms.entry(room).or_default().entry(agent.clone()).or_default();
+            (column.agent, column.session_id) = (agent, session_id);
+            (column.harness, column.model) = (Some(spec.harness), spec.choice.model);
+        }
+        let mut titles = self.titles(COLUMN)?;
+        let room = |(path, columns): (String, BTreeMap<String, Column>)| {
+            let mut columns: Vec<_> = columns.into_values().collect();
+            for column in &mut columns {
+                column.title = titles.remove(&column_id(&path, &column.agent));
+            }
+            columns.sort_by_key(|column| std::cmp::Reverse(column.updated_at));
+            RoomInfo { path, columns }
+        };
+        Ok(rooms.into_iter().map(room).collect())
+    }
+
+    /// Forgets the whole room. Afterwards this store is of no use any more.
+    pub fn remove_room(self) -> Result<()> {
+        let all = self.db.unchecked_transaction()?;
+        for (table, column) in [("records", "room"), ("agents", "room"), ("orders", "room"), ("rooms", "path")] {
+            all.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [&self.room])?;
+        }
+        all.execute(
+            "DELETE FROM titles WHERE kind = ?1 AND substr(id, 1, length(?2)) = ?2",
+            [COLUMN, &column_id(&self.room, "")],
+        )?;
+        Ok(all.commit()?)
+    }
+
+    /// Forgets the dialog with one agent.
+    pub fn remove_records(&self, agent: &str) -> Result<()> {
+        self.db.execute("DELETE FROM records WHERE room = ?1 AND agent = ?2", [&self.room, agent])?;
+        self.save_title(COLUMN, &column_id(&self.room, agent), "")
+    }
+
+    /// Titles that the human gave, by id. `kind`: a program, or [`COLUMN`].
+    pub fn titles(&self, kind: &str) -> Result<HashMap<String, String>> {
+        let mut query = self.db.prepare("SELECT id, title FROM titles WHERE kind = ?1")?;
+        let rows = query.query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Without a title, the original one applies again.
+    pub fn save_title(&self, kind: &str, id: &str, title: &str) -> Result<()> {
+        if title.is_empty() {
+            self.db.execute("DELETE FROM titles WHERE kind = ?1 AND id = ?2", [kind, id])?;
+        } else {
+            let sql = "INSERT OR REPLACE INTO titles (kind, id, title) VALUES (?1, ?2, ?3)";
+            self.db.execute(sql, [kind, id, title])?;
+        }
+        Ok(())
+    }
+
+    /// Leaves something to do for the Konklave that runs `room`.
+    pub fn save_order(&self, room: &str, order: &str) -> Result<()> {
+        self.db.execute("INSERT INTO orders (room, value) VALUES (?1, ?2)", [room, order])?;
+        Ok(())
+    }
+
+    /// What others have left for this room. Every order comes only once, even if it fails.
+    pub fn take_orders(&self) -> Result<Vec<String>> {
+        let mut query = self.db.prepare("DELETE FROM orders WHERE room = ?1 RETURNING id, value")?;
+        let rows = query.query_map([&self.room], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))?;
+        let mut orders = rows.collect::<Result<Vec<_>, _>>()?;
+        orders.sort();
+        Ok(orders.into_iter().map(|(_, order)| order).collect())
+    }
+}
+
+/// Kind of the titles that belong to the dialogs in rooms.
+pub const COLUMN: &str = "room";
+
+/// Names the dialog with an agent across all rooms. No name of an agent contains a line break.
+pub fn column_id(room: &str, agent: &str) -> String {
+    format!("{room}\n{agent}")
 }

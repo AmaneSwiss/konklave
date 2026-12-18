@@ -22,9 +22,13 @@ export async function cleanUp(...dirs) {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 }
 
-export async function start(dataDir, agents, { project = dataDir, language = "en_US.UTF-8", bin = BIN, update = false } = {}) {
+/** Environment for a home folder of its own. */
+export const homeOf = (home) => ({ HOME: home, USERPROFILE: home, CODEX_HOME: undefined, CLAUDE_CONFIG_DIR: undefined, XDG_DATA_HOME: undefined });
+
+/** With `home`, the programs find an empty home folder, and no chats of whoever runs the test. */
+export async function start(dataDir, agents, { project = dataDir, language = "en_US.UTF-8", bin = BIN, update = false, home = null } = {}) {
   const args = ["--no-daemon", "--no-open", ...update ? [] : ["--no-update"], "--data-dir", dataDir, project, ...agents.flatMap((a) => ["--agent", a])];
-  const process_ = spawn(bin, args, { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, LANGUAGE: "", LC_ALL: language } });
+  const process_ = spawn(bin, args, { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, LANGUAGE: "", LC_ALL: language, ...home ? homeOf(home) : {} } });
   running.add(process_);
   process_.on("exit", () => running.delete(process_));
   let text = "";
@@ -42,9 +46,9 @@ export async function start(dataDir, agents, { project = dataDir, language = "en
 export async function connect(url, token) {
   const ws = new WebSocket(`ws://${url.host}/ws`);
   const records = new Map();
-  let state, shared, version, templates, request_ = 0;
+  let state, shared, version, templates, rooms, request_ = 0;
   const seen = [];
-  const catalogs = {}, chats = {}, diffs = {}, accounts = {}, starts = {};
+  const catalogs = {}, chats = {}, diffs = {}, accounts = {}, starts = {}, dialogs = [], imported = [];
   const replies = new Map();
   await new Promise((done, fail) => {
     ws.onopen = () => ws.send(JSON.stringify({ token }));
@@ -53,13 +57,16 @@ export async function connect(url, token) {
       const m = JSON.parse(data);
       seen.push(data);
       if (m.templates) templates = m.templates;
-      if (m.type === "snapshot") { state = m.state; shared = m.shared; version = m.version; Object.assign(catalogs, m.catalogs); Object.assign(accounts, m.accounts); m.records.forEach((r) => records.set(r.seq, r)); done(); }
+      if (m.type === "snapshot") { state = m.state; shared = m.shared; version = m.version; Object.assign(catalogs, m.catalogs); Object.assign(accounts, m.accounts); records.clear(); m.records.forEach((r) => records.set(r.seq, r)); done(); }
       if (m.type === "state") {
         state = m.state;
         for (const a of state.agents) if (a.status === "starting") starts[a.name] = (starts[a.name] ?? 0) + 1;
       }
       if (m.type === "catalog") catalogs[m.source] = m.error ?? m.models;
-      if (m.type === "chats") chats[m.agent] = m;
+      if (m.type === "chats") chats[m.harness] = m;
+      if (m.type === "rooms") rooms = m;
+      if (m.type === "dialog") dialogs.push(m);
+      if (m.type === "imported") imported.push(m);
       if (m.type === "account") accounts[m.harness] = m.account;
       if (m.type === "diff") diffs[m.id] = m.text;
       if (m.type === "record") records.set(m.record.seq, m.record);
@@ -76,7 +83,7 @@ export async function connect(url, token) {
   const all = () => [...records.values()].sort((a, b) => a.seq - b.seq);
   const agent = (name) => state.agents.find((a) => a.name === name);
   const http = (path, options) => fetch(`http://${url.host}${path}`, { headers: { authorization: `Bearer ${token}` }, ...options });
-  return { send, until, entries, status, all, agent, catalogs, chats, diffs, accounts, starts, http, state: () => state, shared: () => shared, version: () => version, template: (id) => templates.find((t) => t.id === id), heard: (text) => seen.some((data) => data.includes(text)) };
+  return { send, until, entries, status, all, agent, catalogs, chats, diffs, accounts, starts, dialogs, imported, rooms: () => rooms, http, state: () => state, shared: () => shared, version: () => version, template: (id) => templates.find((t) => t.id === id), heard: (text) => seen.some((data) => data.includes(text)) };
 }
 
 /** A small PNG with a lit sphere, as if it were a view from Blender. */

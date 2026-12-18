@@ -14,14 +14,15 @@
 //! /crash                                             exits
 //! ```
 
-use crate::chats::Chat;
+use crate::chats::{Chat, ChatRef};
+use crate::history::{History, Reader};
 use crate::{Launch, Out};
 use anyhow::{Context, Result, bail};
 use konklave_core::text::ui_language;
 use konklave_core::{AgentCommand, AgentEvent, Choice, Limit, ModelInfo, Tokens, TurnStatus, human};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -51,18 +52,40 @@ pub async fn sign_in(link: impl Fn(String)) -> Result<()> {
 /// Removed chats of the made-up program. They are only remembered until the end.
 static REMOVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-pub fn chats(remove: &[String]) -> Vec<Chat> {
-    let mut removed = REMOVED.lock().unwrap_or_else(|e| e.into_inner());
-    removed.extend_from_slice(remove);
-    let all =
-        [("sim-a", "Parser", true), ("sim-old", "Review src/main.rs", true), ("sim-foreign", "VS Code", false)];
-    let chat = |(at, (id, title, own)): (u64, (&str, &str, bool))| Chat {
+pub fn chats(cwd: &Path) -> Vec<Chat> {
+    let removed = REMOVED.lock().unwrap_or_else(|e| e.into_inner());
+    let here = cwd.to_string_lossy().into_owned();
+    let all = [
+        ("sim-a", "Parser", true, &*here),
+        ("sim-old", "Review src/main.rs", true, &*here),
+        ("sim-foreign", "VS Code", false, &*here),
+        ("sim-away", "Ideas for the garden", false, "/somewhere/else"),
+    ];
+    let chat = |(at, (id, title, own, project)): (u64, (&str, &str, bool, &str))| Chat {
         id: id.into(),
         title: title.into(),
         updated_at: 1_797_000_000_000 - at * 86_400_000,
         own,
+        project: project.into(),
     };
     (0..).zip(all).map(chat).filter(|c| !removed.contains(&c.id)).collect()
+}
+
+pub fn remove_chats(chats: &[ChatRef]) -> Result<()> {
+    let mut removed = REMOVED.lock().unwrap_or_else(|e| e.into_inner());
+    removed.extend(chats.iter().map(|chat| chat.id.clone()));
+    Ok(())
+}
+
+/// Every chat of the made-up program says the same.
+pub fn dialog() -> History {
+    let mut reader = Reader::default();
+    let at = Some(1_796_000_000_000);
+    reader.human(at, "What does the parser do with empty lines?");
+    reader.tool(at, "t", "Read", "src/parser.rs");
+    reader.result("t", true, "if line.is_empty() { continue; }");
+    reader.message(at, "It skips them. The check is in `src/parser.rs`.");
+    reader.finish()
 }
 
 pub async fn run(launch: Launch, out: Out, mut commands: UnboundedReceiver<AgentCommand>) -> Result<()> {

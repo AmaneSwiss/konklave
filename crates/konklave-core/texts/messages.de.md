@@ -399,6 +399,27 @@ Das neue Programm startet hier nicht.
 ## chat.in_use
 Auf diesem Chat arbeitet gerade {name}. «Neue Sitzung» im Menü der Spalte löst ihn davon.
 
+## chat.unknown
+Diesen Chat gibt es nicht mehr.
+
+## chat.imported
+Importierter Chat «{title}», {program}
+
+## room.unknown
+Diesen Raum gibt es nicht mehr.
+
+## room.current
+Dieses Fenster zeigt diesen Raum gerade. Lösche ihn aus einem anderen Raum heraus.
+
+## room.running
+Dieser Raum läuft gerade. Öffne ihn und lösche den Chat dort.
+
+## room.not_created
+Der Ordner {path} liess sich nicht anlegen: {reason}
+
+## room.no_path
+Gib den ganzen Pfad des Ordners an, zum Beispiel ~/projekte/neu.
+
 ## chat.timeout
 Das Programm nennt seine Chats nicht.
 
@@ -497,9 +518,6 @@ Google, über dein Google-Konto: Gemini und weitere
 
 ## template.opencode
 Was du in opencode eingerichtet hast: eigene Endpunkte, freie Modelle und weitere
-
-## chat.no_removal
-{program} kann Chats nicht entfernen.
 
 ## program.refused
 {program} hat die Antwort verweigert.

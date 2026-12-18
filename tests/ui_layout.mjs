@@ -14,10 +14,7 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /** Runs inside the page. Returns one line per finding. */
 function inspect() {
-  const found = [], panel = document.querySelector(".traffic");
-  // On narrow windows the room log deliberately lies on top of the columns.
-  const over = panel && getComputedStyle(panel).position === "fixed";
-  const root = document.querySelector("dialog[open]") ?? (over ? panel : document.body);
+  const found = [], root = document.querySelector("dialog[open]") ?? document.body;
   const open = document.querySelector(".menu[open] > div");
   const name = (el) => `${el.tagName.toLowerCase()}${el.className && typeof el.className === "string" ? `.${el.className.trim().replace(/\s+/g, ".")}` : ""} «${(el.value && el.tagName === "SELECT" ? el.selectedOptions[0].text : el.textContent.trim() || el.placeholder || el.ariaLabel || "").slice(0, 60)}»`;
   const shown = (el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && el.getBoundingClientRect().width > 0;
@@ -44,7 +41,7 @@ function inspect() {
     if (el.placeholder && !el.value && width(el, el.placeholder) > inner(el) + 1) found.push(`placeholder cut off: ${name(el)}`);
     const r = el.getBoundingClientRect();
     if (el.matches("button, select, input, summary") && (r.right > innerWidth + 1 || r.left < -1)) found.push(`outside the window: ${name(el)}`);
-    if (el.tagName === "BUTTON" && !el.closest(".cards, .traffic li, .menu > div") && el.textContent.trim().length > 1) {
+    if (el.tagName === "BUTTON" && !el.closest(".cards, .place li, .menu > div") && el.textContent.trim().length > 1) {
       const line = parseFloat(getComputedStyle(el).lineHeight);
       const range = document.createRange(); range.selectNodeContents(el);
       if (range.getBoundingClientRect().height > line * 1.6) found.push(`button wraps: ${name(el)}`);
@@ -61,6 +58,7 @@ function inspect() {
 
 const dir = mkdtempSync(join(tmpdir(), "konklave-ui-"));
 const project = mkdtempSync(join(tmpdir(), "konklave-ui-project-"));
+const home = mkdtempSync(join(tmpdir(), "konklave-ui-home-"));
 // Chromium from Snap may only write in its own folder.
 const snap = join(homedir(), "snap/chromium/common");
 const profile = mkdtempSync(join((await import("node:fs")).existsSync(snap) ? snap : tmpdir(), "konklave-ui-"));
@@ -71,7 +69,7 @@ let browser, problems = 0;
 const used = "http://127.0.0.1:9/v1";
 writeFileSync(join(dir, "endpoints.json"), JSON.stringify({ custom: { address: used, keys: { [used]: "test-key" } } }));
 try {
-  const k = await start(dir, ["claude=sim", "codex=sim", "qwen=sim"], { project });
+  const k = await start(dir, ["claude=sim", "codex=sim", "qwen=sim"], { project, home });
   const ready = () => k.until("everyone is idle", () => k.state().agents.every((a) => a.status === "idle"));
   await ready();
   writeFileSync(join(project, "view.png"), png());
@@ -168,7 +166,9 @@ try {
   const close = async () => { await js(`document.querySelector("dialog[open]")?.close(); document.querySelectorAll(".menu[open]").forEach((m) => m.removeAttribute("open"))`); await pause(150); };
   // On narrow windows the buttons of the room are in a menu, always in the same order.
   const room = async (index) => { await js(`document.querySelector(".bar .menu")?.setAttribute("open", "")`); await js(`(document.querySelectorAll(".bar .menu > div > button")[${index}] ?? document.querySelectorAll(".bar > button:not(.badge)")[${index}]).click()`); };
-  const [ADD, SERVERS, ROLES, TRAFFIC, SETTINGS] = [0, 1, 2, 3, 4];
+  const [ADD, SERVERS, ROLES, ROOMS, SETTINGS] = [0, 1, 2, 3, 4];
+
+  const chat = (title) => js(`[...document.querySelectorAll(".place li button")].find((b) => b.textContent.startsWith(${JSON.stringify(title)})).click()`).then(() => pause(300));
 
   for (const language of ["de", "en", "zh"]) {
     await k.send({ type: "resume", agent: "codex" });
@@ -179,10 +179,12 @@ try {
       await look(view("room"));
       await js(`document.querySelector(".round textarea").focus(); document.querySelector(".round .menu").setAttribute("open", "")`); await look(view("round"));
       await close(); await js(`document.activeElement.blur()`);
-      await room(TRAFFIC);
-      await look(view("room-log"));
-      await room(TRAFFIC);
-      await close();
+      await room(ROOMS); await pause(400); await look(view("rooms"));
+      await js(`document.querySelectorAll(".place").forEach((p) => { p.open = true; })`); await look(view("rooms-open"));
+      await js(`document.querySelector(".split .list").scrollTo(0, 1e4)`); await look(view("rooms-outside"));
+      await chat("VS Code"); await look(view("chat"));
+      await click(".view .actions .primary"); await look(view("chat-import"));
+      await js(`document.querySelector(".split .back").click()`); await click(".filter button"); await look(view("new-room")); await close();
       if (width < 720) { await js(`document.querySelector(".bar .menu").setAttribute("open", "")`); await look(view("room-menu")); await close(); }
       for (const pane of [1, 3]) {
         await js(`document.querySelector(".pane:nth-child(${pane}) .menu").setAttribute("open", "")`);
@@ -190,7 +192,7 @@ try {
         await look(view(`menu-${pane}`));
         await close();
       }
-      await js(`document.querySelectorAll(".pane:nth-child(1) .menu > div > button")[2].click()`); await look(view("chats")); await close();
+      await js(`document.querySelectorAll(".pane:nth-child(1) .menu > div > button")[2].click()`); await pause(300); await look(view("chat-of-column")); await close();
       await js(`document.querySelector(".grid").scrollTo(0, 0)`);
       await js(`document.querySelector(".changes.open").scrollIntoView()`); await look(view("copy"));
       await click(".changes.open .actions button:nth-child(2)"); await pause(200); await look(view("diff")); await close();
@@ -242,15 +244,41 @@ try {
     await k.until("claude is idle", () => k.status("claude") === "idle");
     console.log(`ok  ${language} looked through`);
   }
-  // One click removes an own chat, without a question in between.
-  await js(`document.querySelectorAll(".pane:nth-child(1) .menu > div > button")[2].click()`); await pause(300);
-  const rows = () => js(`document.querySelectorAll(".chats li").length`), before = await rows();
-  await click(".chats li button"); await pause(400);
-  if (before !== 3 || await rows() !== 2) problem(`chat not removed: ${before} → ${await rows()}`);
+  // Reading a chat, giving it a title, deleting it.
+  await js(`window.confirm = () => true; window.prompt = () => "A title of my own"`);
+  await room(ROOMS); await pause(500);
+  const rows = () => js(`[...document.querySelectorAll(".place li b")].map((b) => b.textContent).join()`);
+  // Also a folder with a single chat has the button for all of them.
+  const all = await js(`[...document.querySelectorAll(".place")].map((p) => p.querySelector(".actions .danger")?.textContent).join()`);
+  if (!all.includes("3") || !all.includes("1")) problem(`button for all chats of a folder: ${all}`);
+  await chat("VS Code");
+  if (!(await js(`document.querySelector(".view .log").textContent`)).includes("It skips them.")) problem("the dialog of a chat does not appear");
+  await click(".view .actions button:nth-child(2)"); await pause(300);
+  if (!(await rows()).includes("A title of my own")) problem(`chat not renamed: ${await rows()}`);
+  await click(".view .actions .danger"); await pause(500);
+  if ((await rows()).includes("A title of my own")) problem(`chat not removed: ${await rows()}`);
+  // For a new model the choice of programs appears, and a model of the room gets the chat at once.
+  await chat("Ideas for the garden");
+  await click(".view .actions .primary"); await pause(200); await click(".view form .primary"); await look("zh-1440-import-new"); await close();
+  await room(ROOMS); await pause(500); await chat("Ideas for the garden");
+  await click(".view .actions .primary"); await pause(200);
+  await js(`(() => { const to = document.querySelectorAll(".view form select")[1]; to.value = "qwen"; to.dispatchEvent(new Event("change", { bubbles: true })); })()`); await pause(200);
+  await click(".view form .primary");
+  await k.until("qwen got the chat", () => k.entries("qwen", "input").some((i) => i.about?.type === "chat"));
+  await pause(400);
+  if (await js(`!!document.querySelector("dialog[open]")`)) problem("the window does not return to the room after an import");
+  await close();
   await click(".changes.open .actions button");
   await k.until("changes applied", () => k.entries("codex", "changes").at(-1).state === "applied", 10).catch(() => {});
   await pause(600);
   if (k.entries("codex", "changes").at(-1).state !== "applied" || await js(`document.querySelectorAll(".changes.open").length`) !== 0) problem("changes not applied");
+  // All chats of the room at once, except those that a model works with.
+  await room(ROOMS); await pause(500);
+  await click(".place .actions .danger");
+  const left = () => js(`[...document.querySelectorAll(".place:first-of-type li button")].map((b) => b.className).join()`);
+  for (let i = 0; i < 40 && await left() !== "active,active,active"; i++) await pause(100);
+  if (await left() !== "active,active,active" || k.state().agents.length !== 3) problem(`deleting all leaves: ${await left()}`);
+  await close();
   await cdp("Browser.close");
   await pause(1000);
   await k.stop();
@@ -258,7 +286,7 @@ try {
   // A Chromium from a snap may refuse the signal. "Browser.close" has ended it by then, if the run got that far.
   try { browser?.kill(); } catch { /* Nothing more to do. */ }
   await pause(800);
-  await cleanUp(dir, project, profile);
+  await cleanUp(dir, project, profile, home);
 }
 console.log(problems ? `${problems} findings` : "ok  Nothing cut off, nothing overlaps");
 process.exit(problems ? 1 : 0);

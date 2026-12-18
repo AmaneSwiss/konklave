@@ -398,6 +398,27 @@ Konklave 已在为 {path} 运行
 ## chat.in_use
 {name} 正在使用此对话。在该栏菜单中选择“新会话”即可释放。
 
+## chat.unknown
+此对话已不存在。
+
+## chat.imported
+导入的对话“{title}”，{program}
+
+## room.unknown
+此房间已不存在。
+
+## room.current
+此窗口正在显示该房间。请从另一个房间中删除它。
+
+## room.running
+该房间正在运行。请打开它并在那里删除对话。
+
+## room.not_created
+无法创建文件夹 {path}：{reason}
+
+## room.no_path
+请输入文件夹的完整路径，例如 ~/projects/new。
+
 ## chat.timeout
 程序没有列出其对话。
 
@@ -496,9 +517,6 @@ Google，使用你的 Google 账户：Gemini 等
 
 ## template.opencode
 你在 opencode 中配置的内容：自有端点、免费模型等
-
-## chat.no_removal
-{program} 无法移除聊天。
 
 ## program.refused
 {program} 拒绝回答。

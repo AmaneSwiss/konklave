@@ -7,6 +7,7 @@ mod antigravity;
 mod chats;
 mod claude;
 mod codex;
+mod history;
 mod images;
 mod platform;
 mod process;
@@ -14,7 +15,8 @@ mod sim;
 pub mod templates;
 
 pub use accounts::{ACCOUNTS, sign_in, signed_in};
-pub use chats::{Chat, chats};
+pub use chats::{Chat, ChatRef, Places, chats, continues, dialog, remove_chats};
+pub use history::History;
 pub use images::{Images, MAX_BYTES};
 pub use platform::{find, private_dir, real_path, system_locale, write_private};
 

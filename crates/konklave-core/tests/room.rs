@@ -1375,3 +1375,37 @@ fn a_round_survives_a_restart() {
     assert!(sim.started("claude").unwrap().contains("deepseek:\nHello."));
     assert!(sim.started("deepseek").unwrap().contains("claude:\nHi."));
 }
+
+#[test]
+fn an_imported_chat_appears_and_is_read_first() {
+    let mut sim = Sim::new();
+    let entries = vec![(7, Entry::Message { text: "It was a comma.".into() })];
+    // Whoever continues the session itself knows what was said.
+    sim.room.import(sim.now, "claude", entries.clone(), None).unwrap();
+    sim.take();
+    assert_eq!(sim.started("claude"), None);
+    let record = sim.room.records().iter().find(|r| r.agent == "claude").unwrap();
+    assert_eq!((record.at, &record.entry), (7, &entries[0].1), "with the time of back then");
+
+    sim.room.import(sim.now, "codex", entries.clone(), Some("/shared/chat.md")).unwrap();
+    sim.take();
+    let told = sim.started("codex").unwrap();
+    assert!(told.contains("/shared/chat.md") && told.contains("Do nothing else"), "{told}");
+    assert!(sim.room.import(sim.now, "nobody", entries, None).is_err());
+}
+
+#[test]
+fn a_dialog_is_only_erased_once_its_agent_is_gone() {
+    let mut sim = Sim::new();
+    let count = |sim: &Sim, name: &str| sim.room.records().iter().filter(|r| r.agent == name).count();
+    for name in ["claude", "codex"] {
+        sim.human(name, "Hello");
+        sim.answer(name, "Hi.");
+    }
+    let before = count(&sim, "codex");
+    sim.room.erase("claude");
+    assert!(count(&sim, "claude") > 0, "still in the room");
+    sim.room.remove_agent(sim.now, "claude");
+    sim.room.erase("claude");
+    assert_eq!((count(&sim, "claude"), count(&sim, "codex")), (0, before));
+}

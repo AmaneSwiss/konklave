@@ -127,12 +127,15 @@ konklave /tmp --agent a=sim --agent b=sim
   in which it is addressed and the one in which it answers other models. That way Claude can give Qwen a task in
   Chinese and receive the result in English.
 - **Settings:** light, dark or like the system, four color themes, wake-ups per input, access level of new models.
-- **Chats:** every program keeps its own chats, and their number grows with every new session. The menu of a column lists
-  those of this project and removes them one by one or all unused ones at once.
+- **Chats:** every program keeps its own chats, and their number grows with every new session. “Chats and
+  rooms” shows all of them on this computer, per room and also from outside Konklave. You can read, rename and delete
+  them, or import them into a room: a new model with the same program in the same folder continues the chat, any other
+  model gets it as a file to read.
+- **Rooms** are created, opened and deleted in the same place. Deleting one keeps the project folder.
 - **Consumption** per model in the menu of its column: tokens read, from the cache and written.
 - **Restart:** waiting messages, tasks and triggers are kept, even after a crash. A task that was running counts as
   interrupted, and the model that requested it is told so.
-- **Shared folder** for files that do not belong in the project. Its path is shown in the room log.
+- **Shared folder** for files that do not belong in the project. Its path is shown in “Chats and rooms”.
 
 ## Good to know
 

@@ -399,6 +399,27 @@ The new program does not start here.
 ## chat.in_use
 {name} is working with this chat. “New session” in the menu of the column releases it.
 
+## chat.unknown
+This chat no longer exists.
+
+## chat.imported
+Imported chat “{title}”, {program}
+
+## room.unknown
+This room no longer exists.
+
+## room.current
+This window is showing this room. Delete it from another room.
+
+## room.running
+This room is running. Open it and delete the chat there.
+
+## room.not_created
+The folder {path} could not be created: {reason}
+
+## room.no_path
+Enter the full path of the folder, for example ~/projects/new.
+
 ## chat.timeout
 The program does not list its chats.
 
@@ -497,9 +518,6 @@ Google, through your Google account: Gemini and more
 
 ## template.opencode
 What you set up in opencode: your own endpoints, free models and more
-
-## chat.no_removal
-{program} cannot remove chats.
 
 ## program.refused
 {program} refused to answer.

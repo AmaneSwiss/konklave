@@ -774,6 +774,55 @@ impl Room {
         }
     }
 
+    /// Puts an earlier chat into the dialog of an agent, with the times at which it was said. With `file`, its program
+    /// does not know the chat and is asked to read it there.
+    ///
+    /// Only the human does this, so it starts a chain of its own.
+    pub fn import(
+        &mut self,
+        now: Millis,
+        to: &str,
+        entries: Vec<(Millis, Entry)>,
+        file: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.agents.contains_key(to) {
+            return Err(human!("agent.unknown", name = to));
+        }
+        for (at, entry) in entries {
+            if let Some(entry) = entry.taken_out() {
+                self.now = at;
+                self.record(to, entry);
+            }
+        }
+        self.now = now;
+        if let Some(file) = file {
+            let chain = self.new_chain();
+            let delivery = Delivery {
+                from: Sender::Hub,
+                purpose: Purpose::Event,
+                text: file.to_owned(),
+                about: Some(About::Chat),
+                images: Vec::new(),
+                chain,
+                depth: 0,
+                request: None,
+                recorded: None,
+                round: None,
+            };
+            self.enqueue(to, delivery, false);
+            self.pump();
+        }
+        self.effects.push(Effect::StateChanged);
+        Ok(())
+    }
+
+    /// Forgets the dialog of somebody who has left the room.
+    pub fn erase(&mut self, name: &str) {
+        if !self.agents.contains_key(name) {
+            self.records.retain(|r| r.agent != name);
+        }
+    }
+
     /// Input of the human. Starts a new chain and lifts a pause of this agent.
     pub fn human_input(
         &mut self,
@@ -2239,6 +2288,7 @@ fn compose(d: &Delivery, lang: PromptLang, reply: Lang) -> String {
         Some(About::Approval) => prompt!(lang, "about.approval"),
         Some(About::Writing) => prompt!(lang, "about.writing", text = d.text),
         Some(About::ServerReady) => prompt!(lang, "about.server_ready", text = d.text),
+        Some(About::Chat) => prompt!(lang, "about.chat", text = d.text),
         Some(About::Others { round, of }) => prompt!(lang, "about.others", round = round, of = of, text = d.text),
     };
     if d.from != Sender::Human {

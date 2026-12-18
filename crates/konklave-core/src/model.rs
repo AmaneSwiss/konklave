@@ -270,6 +270,8 @@ pub enum About {
     },
     /// The text is the name of the MCP server.
     ServerReady,
+    /// The human hands over an earlier chat. The text is the file with what was said.
+    Chat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +371,27 @@ pub enum Entry {
         files: Vec<FileChange>,
         state: ChangesState,
     },
+}
+
+impl Entry {
+    /// The entry outside of the room it was made in: nothing to decide, no images, and no numbers that mean something
+    /// else elsewhere. `None` if nothing of it is left.
+    pub fn taken_out(mut self) -> Option<Self> {
+        match &mut self {
+            Entry::Input { request, images, .. } => (*request, *images) = (None, Vec::new()),
+            Entry::Tool { ok, images, .. } => {
+                images.clear();
+                // It may have been cut off. Nothing is running any more.
+                ok.get_or_insert(false);
+            }
+            Entry::Approval { allowed, expired, .. } => *expired |= allowed.is_none(),
+            // What it used was counted there.
+            Entry::TurnEnded { tokens, .. } => *tokens = Tokens::default(),
+            Entry::Image { .. } | Entry::Changes { .. } => return None,
+            Entry::Message { .. } | Entry::Note { .. } => {}
+        }
+        Some(self)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -611,7 +611,7 @@ fn text_of(content: &Value) -> String {
 }
 
 /// The essence of a call, otherwise the whole input. Not shortened for approvals.
-fn describe(input: &Value) -> String {
+pub(crate) fn describe(input: &Value) -> String {
     let Some(map) = input.as_object() else { return String::new() };
     let only = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_owned);
     if let Some(command) = only("command") {

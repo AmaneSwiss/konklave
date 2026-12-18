@@ -559,7 +559,7 @@ fn question(q: &Value) -> String {
 }
 
 /// The essence of a call. Not shortened for approvals.
-fn describe(args: &Value) -> String {
+pub(crate) fn describe(args: &Value) -> String {
     let get = |key: &str| args[key].as_str();
     match (
         get("command"),

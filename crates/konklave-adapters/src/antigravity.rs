@@ -9,8 +9,10 @@
 
 use crate::platform::{private_dir, program};
 use crate::process::JsonProcess;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use konklave_core::human;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tokio::process::Command;
 
 pub const PROGRAM: &str = "agy";
@@ -22,6 +24,10 @@ const SIGN_IN: [&str; 3] =
     ["antigravity-oauth-token", "antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session"];
 /// Folder for the files of the CLI, in `~/.gemini` and in what stands in for it.
 const CLI: &str = "antigravity-cli";
+/// Folder for the chats in there.
+const CHATS: &str = "conversations";
+/// Folder in the folder of a room that stands in for `~/.gemini`.
+pub const OWN: &str = "antigravity";
 
 /// Makes Antigravity ask before it writes. Konklave answers by the right to write.
 const SETTINGS: &str = r#"{"permissions": {"ask": ["write_file(*)"]}}"#;
@@ -119,6 +125,63 @@ pub fn serve(cwd: &Path, home: &Path) -> Result<JsonProcess> {
     JsonProcess::spawn(NAME, command)
 }
 
+/// The program as the human uses it in the terminal. Only to ask for their chats.
+pub fn serve_human(cwd: &Path) -> Result<JsonProcess> {
+    let mut command = Command::new(program(PROGRAM));
+    command.arg("acp").current_dir(cwd);
+    for_status(&mut command);
+    JsonProcess::spawn(NAME, command)
+}
+
+/// Every folder with chats, and whether it is one of Konklave. `rooms`: folder with the folders of all rooms.
+pub fn folders(rooms: &Path) -> Vec<(PathBuf, bool)> {
+    let human = std::env::home_dir().map(|home| (home.join(".gemini"), false));
+    let own = std::fs::read_dir(rooms).into_iter().flatten().flatten().map(|room| (room.path().join(OWN), true));
+    let filled = |folder: &Path| {
+        std::fs::read_dir(folder.join(CLI).join(CHATS)).is_ok_and(|mut chats| chats.next().is_some())
+    };
+    human.into_iter().chain(own).filter(|(folder, _)| filled(folder)).collect()
+}
+
+/// Whether the chat is in this folder.
+pub fn holds(folder: &Path, id: &str) -> bool {
+    folder.join(CLI).join(CHATS).join(format!("{id}.db")).is_file()
+}
+
+/// What was said in a chat, as Antigravity itself writes it down.
+pub fn transcript(id: &str, rooms: &Path) -> Option<PathBuf> {
+    let (folder, _) = folders(rooms).into_iter().find(|(folder, _)| holds(folder, id))?;
+    let logs = folder.join(CLI).join("brain").join(id).join(".system_generated/logs");
+    ["transcript_full.jsonl", "transcript.jsonl"]
+        .into_iter()
+        .map(|name| logs.join(name))
+        .find(|file| file.is_file())
+}
+
+/// Antigravity removes the chats of the human itself. Its command does not know the folders of Konklave, so the files
+/// in there are removed here.
+pub async fn remove_chat(id: &str, rooms: &Path) -> Result<()> {
+    let found = folders(rooms).into_iter().find(|(folder, _)| holds(folder, id));
+    let (folder, own) = found.with_context(|| human!("chat.unknown"))?;
+    if !own {
+        let mut command = Command::new(program(PROGRAM));
+        command.args(["conversations", "clean", "--yes", id]).stdin(Stdio::null()).kill_on_drop(true);
+        let output = command.output().await?;
+        if !output.status.success() {
+            bail!("agy conversations clean: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        return Ok(());
+    }
+    let cli = folder.join(CLI);
+    let file = |end: &str| cli.join(CHATS).join(format!("{id}.db{end}"));
+    let rest = [cli.join("brain").join(id), cli.join("annotations").join(format!("{id}.pbtxt"))];
+    // The main file goes last. If something fails before, the chat stays visible and can be tried again.
+    for part in rest.into_iter().chain([file("-wal"), file("-shm"), file("")]) {
+        crate::chats::delete(&part)?;
+    }
+    Ok(())
+}
+
 /// Lets `agy login --status` look where [`serve`] does.
 pub fn for_status(command: &mut Command) {
     if signed_in_by_file().is_some() {
@@ -199,6 +262,25 @@ mod tests {
         link(&own, None).unwrap();
         assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0, "signed out there means signed out here");
         assert!(human.join(unified).exists());
+    }
+
+    #[tokio::test]
+    async fn a_chat_in_the_folder_of_a_room_goes_with_all_its_files() {
+        let rooms = folder("antigravity-rooms");
+        let _ = std::fs::remove_dir_all(&rooms);
+        let cli = rooms.join("a").join(OWN).join(CLI);
+        for id in ["one", "two"] {
+            let logs = cli.join("brain").join(id).join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::create_dir_all(cli.join(CHATS)).unwrap();
+            std::fs::write(logs.join("transcript.jsonl"), "").unwrap();
+            std::fs::write(cli.join(CHATS).join(format!("{id}.db")), "").unwrap();
+        }
+        assert!(transcript("one", &rooms).is_some());
+        remove_chat("one", &rooms).await.unwrap();
+        assert!(remove_chat("one", &rooms).await.is_err(), "it is gone");
+        assert!(!cli.join("brain/one").exists() && cli.join("brain/two").exists());
+        assert!(holds(&rooms.join("a").join(OWN), "two"));
     }
 
     #[cfg(target_os = "linux")]
