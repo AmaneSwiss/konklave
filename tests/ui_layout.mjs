@@ -98,6 +98,8 @@ try {
   await k.send({ type: "send", agent: "claude", text: '/call delegate_task {"agent":"codex","goal":"/approve cargo test --workspace --all-targets","write":true}' });
   await k.until("claude is idle", () => k.status("claude") === "idle");
 
+  // A browser left over from another run would answer in place of the new one.
+  if (await fetch(`http://127.0.0.1:${PORT}/json`).then(() => true, () => false)) throw new Error(`port ${PORT} is taken, probably by a browser that an earlier run left behind`);
   browser = spawn(CHROMIUM, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore" });
   let tabs;
   for (let i = 0; i < 60 && !tabs?.length; i++) {
@@ -253,7 +255,8 @@ try {
   await pause(1000);
   await k.stop();
 } finally {
-  browser?.kill();
+  // A Chromium from a snap may refuse the signal. "Browser.close" has ended it by then, if the run got that far.
+  try { browser?.kill(); } catch { /* Nothing more to do. */ }
   await pause(800);
   await cleanUp(dir, project, profile);
 }
