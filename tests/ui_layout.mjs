@@ -136,15 +136,43 @@ try {
   await js(`document.querySelector(".round .plain").click()`); await pause(200);
   if (await chosen() !== "claude,qwen") problem("selection not reset");
 
-  // Arrow up brings back what was sent from a field, arrow down the draft, and Escape leaves the field.
-  const key = (name) => js(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "${name}", bubbles: true, cancelable: true }))`);
+  // Arrow up at the very start brings back what was sent from a field, arrow down at the very end the draft, and Escape
+  // leaves the field. Real keys, because the browser moves the cursor.
+  const key = async (name, repeat = false) => {
+    const code = { ArrowUp: 38, ArrowDown: 40, Escape: 27, Enter: 13 }[name];
+    const event = { key: name, code: name, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code };
+    await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", autoRepeat: repeat, ...event });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+    await pause(100);
+  };
   const typed = () => js(`document.activeElement.value`);
+  const cursor = () => js(`document.activeElement.selectionStart`);
+  const type = (text) => js(`(() => { const el = document.activeElement; el.value = ${JSON.stringify(text)}; el.dispatchEvent(new Event("input", { bubbles: true })); el.setSelectionRange(el.value.length, el.value.length); })()`).then(() => pause(100));
   await js(`localStorage.setItem("konklave.sent.claude", JSON.stringify(["first", "second\\nline"])); document.querySelector(".pane .composer textarea").focus()`);
-  await key("ArrowUp"); await pause(100); const newest = await typed();
-  await key("ArrowUp"); await pause(100); const older = await typed();
-  await key("ArrowDown"); await pause(100); await key("ArrowDown"); await pause(100);
+  await key("ArrowUp"); const newest = await typed();
+  await key("ArrowUp"); const older = await typed();
+  for (let i = 0; i < 6 && await typed() !== ""; i++) await key("ArrowDown");
   if (newest !== "second\nline" || older !== "first" || await typed() !== "") problem(`history of a field: ${JSON.stringify([newest, older, await typed()])}`);
-  await key("Escape"); await pause(100);
+  // One long line that the browser wraps, and one with breaks of its own.
+  for (const draft of ["many words ".repeat(30).trim(), "one\ntwo\nthree"]) {
+    await type(draft);
+    let steps = 0;
+    for (let last = await cursor(); last > 0 && steps < 20; steps++) {
+      await key("ArrowUp");
+      const now = await cursor();
+      if (await typed() !== draft || now >= last) { problem(`arrow up leaves the text at ${last} of ${draft.length}`); break; }
+      last = now;
+    }
+    if (steps < 3) problem(`arrow up skips lines: ${steps} steps`);
+    await key("ArrowUp", true);
+    if (await typed() !== draft) problem("holding arrow up leaves the text");
+    await key("ArrowUp");
+    if (await typed() !== "second\nline") problem(`arrow up at the start brings back nothing: ${await typed()}`);
+    for (let i = 0; i < 6 && await typed() !== draft; i++) await key("ArrowDown");
+    if (await typed() !== draft) problem("the draft does not come back");
+  }
+  await type("");
+  await key("Escape");
   if (await js(`document.activeElement.tagName`) === "TEXTAREA") problem("Escape does not leave the field");
   await js(`localStorage.removeItem("konklave.sent.claude")`);
 
@@ -156,6 +184,18 @@ try {
   await js(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`); await pause(100);
   if (await js(`document.querySelectorAll(".menu[open]").length`) !== 0) problem("Escape does not close an open menu");
   await size(1440, 900);
+  // A click elsewhere closes a menu, a click into it does not, and its button still opens and closes it.
+  const press = async (selector) => {
+    const [x, y] = await js(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+    await pause(150);
+  };
+  for (const [menu, inside] of [[".pane:nth-child(1) .menu", "hr"], [".round .menu", "label:last-child small"]]) {
+    const open = () => js(`document.querySelector("${menu}").open`);
+    const states = [];
+    for (const target of [`${menu} summary`, `${menu} > div ${inside}`, ".pane:nth-child(3) .log", `${menu} summary`, `${menu} summary`]) { await press(target); states.push(await open()); }
+    if (states.join() !== "true,true,false,true,false") problem(`clicks on ${menu}: ${states}`);
+  }
 
   const look = async (view) => {
     await pause(250);

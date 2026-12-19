@@ -543,19 +543,28 @@ function Composer({ name, busy, bind, onSend, to }) {
     setError(failed);
     if (!failed) { sent.add(key, text); past.current = { at: 0, draft: "" }; setText(""); setImages([]); }
   };
-  // Arrow up on the first line goes back in what was sent, arrow down on the last line forward again, to the draft.
+  // Arrow up goes back in what was sent, but only from the very start of the text, so that the key still moves through a
+  // text of several lines. Arrow down goes forward again from the very end, up to the draft.
   const recall = (e) => {
-    const el = e.target, up = e.key === "ArrowUp", now = past.current;
-    if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing || el.selectionStart !== el.selectionEnd) return false;
-    // An entry of several lines that was not touched counts as one line, or nobody would get past it.
-    const inside = up ? text.slice(0, el.selectionStart).includes("\n") : text.slice(el.selectionEnd).includes("\n");
-    if ((!up && now.at === 0) || (inside && text !== now.shown)) return false;
-    const all = sent.read(key), at = now.at + (up ? 1 : -1);
-    if (at > all.length) return false;
+    const el = e.target, up = e.key === "ArrowUp", now = past.current, from = el.selectionStart;
+    if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing || from !== el.selectionEnd) return false;
+    const all = sent.read(key), at = now.at + (up ? 1 : -1), edge = up ? 0 : text.length;
+    if (at < 0 || at > all.length) return false;
+    if (from !== edge) {
+      // Not every browser moves the cursor on from the outermost line. Then it goes to the edge here.
+      setTimeout(() => { if (el.selectionStart === from && el.selectionEnd === from) el.setSelectionRange(edge, edge); });
+      return false;
+    }
+    // Whoever holds the key down wants to get to the edge, not beyond it.
+    if (e.repeat) return true;
     if (now.at === 0) now.draft = text;
     now.at = at;
-    now.shown = at === 0 ? now.draft : all[all.length - at];
-    setText(now.shown);
+    const shown = at === 0 ? now.draft : all[all.length - at], cursor = up ? 0 : shown.length;
+    // At once and not with the next drawing, which would put the cursor at the end.
+    el.value = shown;
+    el.setSelectionRange(cursor, cursor);
+    el.scrollTop = up ? 0 : el.scrollHeight;
+    setText(shown);
     return true;
   };
   const onKeyDown = (e) => {
@@ -1049,6 +1058,12 @@ function Settings({ onClose }) {
 
 function App() {
   const [, tick] = useState(0);
+  // A click anywhere else closes an open menu.
+  useEffect(() => {
+    const outside = (e) => document.querySelectorAll("details.menu[open]").forEach((menu) => { if (!menu.contains(e.target)) menu.removeAttribute("open"); });
+    document.addEventListener("pointerdown", outside, true);
+    return () => document.removeEventListener("pointerdown", outside, true);
+  }, []);
   // Escape closes an open menu, otherwise it takes the cursor out of a field. In a dialog the key keeps its meaning
   // and closes the dialog.
   useEffect(() => {
