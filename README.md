@@ -27,6 +27,8 @@ DeepSeek, OpenRouter, Strata, Ollama or LM Studio.
      read, watch, ask, delegate
 ```
 
+![Konklave room in dark mode showing two models claude and codex](konklave.png)
+
 ## Requirements
 
 - Linux, Windows or macOS 12 and newer, each on amd64 or arm64. On macOS, Konklave has not been tested with real models
