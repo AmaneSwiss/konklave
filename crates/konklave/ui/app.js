@@ -499,8 +499,47 @@ function Pane({ agent, span, focused, onFocus, openDialog }) {
       ${live && html`<div class="message live" dangerouslySetInnerHTML=${{ __html: markdown(live) }} />`}
     </div>
     ${(error || agent.error) && html`<p class="error" role="alert">${error ?? agent.error}</p>`}
-    <${Composer} name=${name} busy=${busy} bind=${composer.current} onSend=${() => { stick.current = true; }} />
+    ${agent.waiting.length > 0 && html`<ul class="waiting" aria-label=${t("waiting", { name })}>${agent.waiting.map((item) => html`<${Waiting} key=${item.id} agent=${agent} item=${item} run=${run} />`)}</ul>`}
+    <${Composer} name=${name} busy=${busy} late=${ONLY_BETWEEN_TURNS.includes(agent.harness)} bind=${composer.current} onSend=${() => { stick.current = true; }} />
   </section>`;
+}
+
+/** These take a message only between two turns. */
+const ONLY_BETWEEN_TURNS = ["antigravity", "opencode"];
+
+/** Can a waiting message go to the model right now? */
+function sendable({ status, harness }) {
+  if (status === "working" || status === "waiting_agent") return !ONLY_BETWEEN_TURNS.includes(harness);
+  return status === "idle" || (status === "paused" && !store.state.halted);
+}
+
+/** A message that waits until the model is done. While it is being edited, the hub holds it back. */
+function Waiting({ agent, item, run }) {
+  const asked = useRef(false);
+  const tell = (type, more) => run({ type, agent: agent.name, id: item.id, ...more });
+  if (item.editing) return html`<li><${WaitingEditor} item=${item} focus=${asked.current} onDone=${(text) => { asked.current = false; tell("save_waiting", { text }); }} /></li>`;
+  return html`<li>
+    <div class="text">${item.text}<${Pictures} ids=${item.images} /></div>
+    <div class="actions">
+      ${sendable(agent) && html`<button title=${t("waiting.send_hint")} onClick=${() => tell("send_waiting")}>${t("waiting.send")}</button>`}
+      <button onClick=${() => { asked.current = true; tell("edit_waiting"); }}>${t("waiting.edit")}</button>
+      <button class="danger" onClick=${() => tell("remove_waiting")}>${t("waiting.delete")}</button>
+    </div></li>`;
+}
+
+function WaitingEditor({ item, focus, onDone }) {
+  const [text, setText] = useState(item.text), field = useRef();
+  useEffect(() => { if (focus) { field.current.focus(); field.current.setSelectionRange(text.length, text.length); field.current.closest("li").scrollIntoView({ block: "nearest" }); } }, []);
+  const ready = text.trim() || item.images.length > 0;
+  const onKeyDown = (e) => {
+    if (e.isComposing) return;
+    // Only this one ends here, the field below keeps its own meaning of the key.
+    if (e.key === "Escape") { e.stopPropagation(); onDone(null); }
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (ready) onDone(text); }
+  };
+  return html`<textarea ref=${field} rows="2" value=${text} aria-label=${t("waiting.field")} onInput=${(e) => setText(e.target.value)} onKeyDown=${onKeyDown}></textarea>
+    <${Pictures} ids=${item.images} />
+    <div class="actions"><button class="primary" disabled=${!ready} onClick=${() => onDone(text)}>${t("save")}</button><button onClick=${() => onDone(null)}>${t("cancel")}</button></div>`;
 }
 
 // What was sent from each field, oldest first, so that "arrow up" brings it back. Kept across reloads.
@@ -521,7 +560,7 @@ const drafts = {
 };
 
 /** Field for a message to one model, or with `to` for several at once. */
-function Composer({ name, busy, bind, onSend, to }) {
+function Composer({ name, busy, late, bind, onSend, to }) {
   const key = to ? "*" : name;
   const [text, setText] = useState(() => drafts.read(key)), [images, setImages] = useState([]), [error, setError] = useState(null);
   useEffect(() => drafts.write(key, text), [text]);
@@ -546,7 +585,8 @@ function Composer({ name, busy, bind, onSend, to }) {
     if (!to && at && !everyone && !agents.includes(at)) return setError(t("send.unknown", { name: at }));
     if (!ready) return;
     if (to && !to.length) return setError(t("round.none"));
-    const each = (everyone ? agents : [at ?? name]).map((agent) => ({ type: "send", agent, text: rest ?? text, images, urgent }));
+    const lateOnes = store.state.agents.filter((a) => ONLY_BETWEEN_TURNS.includes(a.harness)).map((a) => a.name);
+    const each = (everyone ? agents : [at ?? name]).map((agent) => ({ type: "send", agent, text: rest ?? text, images, urgent: urgent && !lateOnes.includes(agent) }));
     onSend?.();
     const errors = await Promise.all((to ? [{ type: "send_round", agents: to, text, images }] : each).map(send));
     const failed = errors.find(Boolean) ?? null;
@@ -592,7 +632,7 @@ function Composer({ name, busy, bind, onSend, to }) {
     <textarea ref=${field} rows="1" value=${text} aria-label=${to ? t("round") : t("send.to", { name })} placeholder=${to ? t("round.placeholder") : t("send.to", { name })}
       onInput=${(e) => setText(e.target.value)} onKeyDown=${onKeyDown} onPaste=${onPaste}></textarea>
     <button class="primary" disabled=${!ready}>${t(busy ? "send.queue" : "send.send")}</button>
-    ${busy && ready && html`<small>${t("send.urgent")}</small>`}
+    ${busy && ready && html`<small>${t(late ? "send.waits" : "send.urgent", { name })}</small>`}
     ${error && html`<small class="error" role="alert">${error}</small>`}
   </form>`;
 }

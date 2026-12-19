@@ -44,6 +44,18 @@ Konklave 向用户显示的文本，不含界面的固定文本（`ui/lang/`）�
 ## input.empty
 消息为空。
 
+## waiting.gone
+这条消息已不在等待。
+
+## waiting.halted
+一切已停止。请先选择“继续”。
+
+## waiting.approval
+{name} 正在等待批准。请先处理该请求。
+
+## waiting.withdrawn
+回合中的最后一条消息未送达 {name}，且已被你删除。
+
 ## round.nobody
 请至少选择一个模型。
 

@@ -191,6 +191,25 @@ const tests = {
     await k.until("c is idle", () => k.status("c") === "idle");
     assert.equal(k.entries("c", "input").length, before);
   },
+  async "A waiting message can be changed, removed and sent at once"(k) {
+    const rest = k.entries("c", "input").length;
+    const waiting = () => k.agent("c").waiting, tell = (type, item, more) => k.send({ type, agent: "c", id: item.id, ...more });
+    await k.send({ type: "send", agent: "c", text: "/slow 150" });
+    await k.until("c is working", () => k.status("c") === "working");
+    for (const text of ["/say one", "/say two", "/say three"]) assert.equal(await k.send({ type: "send", agent: "c", text }), null);
+    const [one, two, three] = waiting();
+    assert.equal(await tell("remove_waiting", one), null);
+    assert.match(await tell("remove_waiting", one), /no longer waiting/);
+    assert.equal(await tell("send_waiting", three), null);
+    assert.equal(await tell("edit_waiting", two), null);
+    assert.deepEqual(waiting().map((w) => [w.text, w.editing]), [["/say two", true]]);
+    await k.until("c is idle", () => k.status("c") === "idle");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(waiting().length, 1, "held back while it is being changed");
+    assert.equal(await tell("save_waiting", two, { text: "/say two, better" }), null);
+    await k.until("the changed one arrives", () => k.status("c") === "idle" && k.entries("c", "message").at(-1)?.text === "two, better");
+    assert.deepEqual(k.entries("c", "input").slice(rest).map((i) => [i.text, i.injected]), [["/slow 150", false], ["/say three", true], ["/say two, better", false]]);
+  },
   async "Changes and urgent messages during a restart are not lost"(k) {
     const { access, private: hidden, model, effort } = k.agent("c");
     await k.send({ type: "send", agent: "c", text: "/slow 200" });

@@ -125,6 +125,9 @@ konklave /tmp --agent a=sim --agent b=sim
   model that is nobody's sub-agent. The names above the field select or deselect a model.
   Under “Options” you decide whether the models see each other's answers only when all have finished, and whether
   they then reply to each other for up to three rounds.
+- **While a model works,** your message waits above the field until the model is done. There you can edit it, delete it or
+  send it at once, into the running answer. `Ctrl+Enter` in the field does the latter directly. Antigravity and opencode
+  only take messages between two answers.
 - **Images** can be pasted or dropped. The models show each other images, including views from Blender.
 - **Languages:** the interface is available in German, English and Chinese. For every model you also set the language
   in which it is addressed and the one in which it answers other models. That way Claude can give Qwen a task in

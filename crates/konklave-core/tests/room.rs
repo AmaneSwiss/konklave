@@ -1409,3 +1409,107 @@ fn a_dialog_is_only_erased_once_its_agent_is_gone() {
     sim.room.erase("claude");
     assert_eq!((count(&sim, "claude"), count(&sim, "codex")), (0, before));
 }
+
+/// Ids and texts of what waits for `agent`.
+fn waiting(sim: &Sim, agent: &str) -> Vec<(u64, String)> {
+    let view = sim.room.views().into_iter().find(|v| v.spec.name == agent).unwrap();
+    view.waiting.into_iter().map(|w| (w.id, w.text)).collect()
+}
+
+#[test]
+fn a_waiting_message_can_be_changed_removed_and_sent_at_once() {
+    let mut sim = Sim::new();
+    sim.human("claude", "go");
+    sim.human("codex", "work");
+    sim.call("claude", "send_message", json!({"agent": "codex", "text": "from the model"}));
+    for text in ["one", "two", "three"] {
+        sim.human("codex", text);
+        assert!(sim.effects.contains(&Effect::StateChanged), "the window shows it at once");
+    }
+    let all = waiting(&sim, "codex");
+    let texts: Vec<_> = all.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["one", "two", "three"], "what comes from models is not up for change");
+    let [one, two, three] = [all[0].0, all[1].0, all[2].0];
+
+    sim.room.remove_waiting(sim.now, "codex", one).unwrap();
+    assert!(sim.room.remove_waiting(sim.now, "codex", one).is_err(), "it is gone");
+    sim.room.save_waiting(sim.now, "codex", two, Some("two, better".into())).unwrap();
+    assert!(sim.room.save_waiting(sim.now, "codex", two, Some("  ".into())).is_err());
+    sim.room.send_waiting(sim.now, "codex", three).unwrap();
+    sim.take();
+    assert!(sim.commanded("codex", &AgentCommand::Inject { text: "three".into(), images: vec![] }));
+    assert_eq!(waiting(&sim, "codex"), [(two, "two, better".into())]);
+    sim.answer("codex", "done");
+    assert!(sim.started("codex").unwrap().ends_with("two, better"));
+}
+
+#[test]
+fn a_message_is_not_delivered_while_the_human_changes_it() {
+    let mut sim = Sim::new();
+    for text in ["work", "draft", "and then this"] {
+        sim.human("codex", text);
+    }
+    let id = waiting(&sim, "codex")[0].0;
+    sim.room.edit_waiting("codex", id).unwrap();
+    sim.answer("codex", "done");
+    assert_eq!((sim.started("codex"), sim.status("codex")), (None, Status::Idle), "the order stays");
+
+    // Also after a restart, and then the window shows it for editing again.
+    let saved = serde_json::to_string(&sim.room.pending()).unwrap();
+    let mut later = Sim::new();
+    later.room.restore_pending(later.now, serde_json::from_str(&saved).unwrap());
+    later.event("codex", AgentEvent::Ready { session_id: None });
+    assert_eq!(later.started("codex"), None);
+    let view = later.room.views().into_iter().find(|v| v.spec.name == "codex").unwrap();
+    assert!(view.waiting[0].editing && view.waiting[0].id == id && !view.waiting[1].editing);
+
+    sim.human("claude", "go");
+    sim.call("claude", "send_message", json!({"agent": "codex", "text": "from the model"}));
+    assert!(sim.started("codex").unwrap().contains("from the model"), "others do not wait for it");
+    sim.answer("codex", "ok");
+    sim.room.save_waiting(sim.now, "codex", id, None).unwrap();
+    sim.take();
+    assert!(sim.started("codex").unwrap().ends_with("draft"), "cancelled, so as it was");
+    sim.answer("codex", "ok");
+    assert!(sim.started("codex").unwrap().ends_with("and then this"));
+}
+
+#[test]
+fn sending_at_once_needs_somebody_who_listens() {
+    let mut sim = Sim::new();
+    sim.human("codex", "work");
+    sim.human("codex", "first");
+    sim.human("codex", "second");
+    let second = waiting(&sim, "codex")[1].0;
+    sim.event("codex", AgentEvent::ApprovalRequested { id: "a".into(), title: "x".into(), detail: "y".into() });
+    assert!(sim.room.send_waiting(sim.now, "codex", second).is_err(), "the approval comes first");
+    assert_eq!(waiting(&sim, "codex").len(), 2, "a refusal loses nothing");
+    sim.room.answer_approval(sim.now, "codex", "a", true).unwrap();
+
+    // Stopped: it goes first and the model continues.
+    sim.room.stop_agent(sim.now, "codex");
+    sim.event("codex", AgentEvent::TurnFinished { status: TurnStatus::Interrupted, error: None });
+    assert_eq!(sim.status("codex"), Status::Paused);
+    sim.room.send_waiting(sim.now, "codex", second).unwrap();
+    sim.take();
+    assert!(sim.started("codex").unwrap().ends_with("second"));
+    sim.answer("codex", "ok");
+    assert!(sim.started("codex").unwrap().ends_with("first"));
+}
+
+#[test]
+fn a_message_for_several_still_counts_when_sent_at_once() {
+    let mut sim = Sim::new();
+    sim.human("codex", "work");
+    let both = ["claude".to_owned(), "codex".to_owned()];
+    sim.room.human_round(sim.now, &both, "What do you think?", vec![], true, 1).unwrap();
+    sim.take();
+    let id = waiting(&sim, "codex")[0].0;
+    sim.room.send_waiting(sim.now, "codex", id).unwrap();
+    sim.take();
+    sim.answer("claude", "Yes.");
+    assert_eq!(sim.started("claude"), None, "codex has not answered yet");
+    sim.answer("codex", "No.");
+    assert!(sim.started("claude").unwrap().contains("No."));
+    assert!(sim.started("codex").unwrap().contains("Yes."));
+}

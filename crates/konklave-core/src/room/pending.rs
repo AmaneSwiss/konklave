@@ -21,6 +21,7 @@ pub struct Pending {
     subscriptions: Vec<Subscription>,
     rounds: BTreeMap<u64, Round>,
     next_round: u64,
+    next_delivery: u64,
 }
 
 impl Room {
@@ -49,6 +50,7 @@ impl Room {
             subscriptions: self.subscriptions.clone(),
             rounds: self.rounds.clone(),
             next_round: self.next_round,
+            next_delivery: self.next_delivery,
         }
     }
 
@@ -63,6 +65,7 @@ impl Room {
         self.chains = pending.chains.into_iter().collect();
         self.requests = pending.requests;
         self.subscriptions = pending.subscriptions;
+        self.next_delivery = pending.next_delivery;
         (self.rounds, self.next_round) = (pending.rounds, pending.next_round);
         self.subscriptions.retain(|s| [&s.by, &s.target].iter().all(|n| self.agents.contains_key(*n)));
         for (name, agent) in &mut self.agents {
@@ -71,6 +74,11 @@ impl Room {
         for (name, queue) in pending.queues {
             if let Some(agent) = self.agents.get_mut(&name) {
                 agent.queue = queue;
+                // From before messages had an id.
+                for delivery in agent.queue.iter_mut().filter(|d| d.id == 0) {
+                    self.next_delivery += 1;
+                    delivery.id = self.next_delivery;
+                }
             }
         }
         for (name, mut turn) in pending.turns {

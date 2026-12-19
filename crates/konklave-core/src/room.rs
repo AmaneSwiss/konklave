@@ -5,6 +5,7 @@
 
 mod changes;
 mod pending;
+mod waiting;
 
 use crate::model::*;
 use crate::relations::{Relation, Relations};
@@ -17,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 pub use pending::Pending;
+pub use waiting::WaitingView;
 
 /// This deep may an impulse be passed on from model to model.
 pub const MAX_DEPTH: u32 = 8;
@@ -145,6 +147,8 @@ pub struct AgentView {
     pub status: Status,
     pub live: String,
     pub queued: usize,
+    /// What of that comes from the human and can still be changed.
+    pub waiting: Vec<WaitingView>,
     pub waiting_for: Option<String>,
     pub context_percent: Option<u8>,
     pub limits: Vec<Limit>,
@@ -169,6 +173,12 @@ struct Delivery {
     request: Option<RequestId>,
     /// Already in the history, because the injection came too late.
     recorded: Option<Seq>,
+    /// Tells messages in the queue apart. 0: was not in one yet.
+    #[serde(default)]
+    id: u64,
+    /// The human is changing it right now.
+    #[serde(default)]
+    editing: bool,
     /// The human sent it to several models at once.
     #[serde(default)]
     round: Option<u64>,
@@ -378,6 +388,7 @@ pub struct Room {
     last_writer: Option<String>,
     rounds: BTreeMap<u64, Round>,
     next_round: u64,
+    next_delivery: u64,
     now: Millis,
     effects: Vec<Effect>,
 }
@@ -428,6 +439,7 @@ impl Room {
                 status: self.status(name),
                 live: agent.live.clone(),
                 queued: agent.queue.len(),
+                waiting: agent.waiting(),
                 waiting_for: self.waits_for(name),
                 context_percent: agent.context_percent,
                 limits: agent.limits.clone(),
@@ -645,6 +657,8 @@ impl Room {
             depth,
             request: None,
             recorded: None,
+            id: 0,
+            editing: false,
             round: None,
         };
         self.enqueue(to, delivery, false);
@@ -807,6 +821,8 @@ impl Room {
                 depth: 0,
                 request: None,
                 recorded: None,
+                id: 0,
+                editing: false,
                 round: None,
             };
             self.enqueue(to, delivery, false);
@@ -944,6 +960,8 @@ impl Room {
             depth: 0,
             request: None,
             recorded: None,
+            id: 0,
+            editing: false,
             round,
         };
         self.enqueue(to, delivery, urgent);
@@ -994,6 +1012,8 @@ impl Room {
                     depth: 1,
                     request: None,
                     recorded: None,
+                    id: 0,
+                    editing: false,
                     round: Some(self.next_round),
                 };
                 self.enqueue(name, delivery, false);
@@ -1656,6 +1676,8 @@ impl Room {
             depth: depth + 1,
             request,
             recorded: None,
+            id: 0,
+            editing: false,
             round: None,
         })
     }
@@ -1667,7 +1689,11 @@ impl Room {
     // ---- Delivery --------------------------------------------------------------------------------
 
     /// Queues or delivers at once. Returns whether the message reached the current turn.
-    fn enqueue(&mut self, to: &str, delivery: Delivery, urgent: bool) -> bool {
+    fn enqueue(&mut self, to: &str, mut delivery: Delivery, urgent: bool) -> bool {
+        if delivery.id == 0 {
+            self.next_delivery += 1;
+            delivery.id = self.next_delivery;
+        }
         let halted = self.halted;
         let (lang, reply) = (self.prompt_language(to), self.reply_language(to));
         let Some(agent) = self.agents.get_mut(to) else { return false };
@@ -1690,6 +1716,7 @@ impl Room {
             agent.queue.len()
         };
         agent.queue.insert(at, delivery);
+        self.effects.push(Effect::StateChanged);
         // An agent that is only watching should not miss its messages.
         for watch in self.take_watches(|w| w.watcher == to) {
             self.end_watch(watch, "message_for_you");
@@ -1711,12 +1738,15 @@ impl Room {
                 continue;
             }
             let (chains, requests) = (&self.chains, &self.requests);
-            let held = |d: &Delivery| {
+            // What the human wrote after a message that they are changing may build on it.
+            let edited = agent.queue.iter().position(|d| d.editing).unwrap_or(usize::MAX);
+            let held = |(at, d): (usize, &Delivery)| {
                 let request = d.request.and_then(|id| requests.get(&id));
-                chains.get(&d.chain).is_some_and(|c| c.halted)
+                (d.from == Sender::Human && at >= edited)
+                    || chains.get(&d.chain).is_some_and(|c| c.halted)
                     || request.is_some_and(|r| (another_writes && r.write) || (r.isolated && r.tree.is_none()))
             };
-            let Some(first) = agent.queue.iter().position(|d| !held(d)) else { continue };
+            let Some(first) = agent.queue.iter().enumerate().position(|d| !held(d)) else { continue };
             let Some(first) = agent.queue.remove(first) else { continue };
             let mut batch = vec![first];
             // Plain messages of the same chain go into one turn together.
@@ -1950,6 +1980,8 @@ impl Room {
             depth: request.depth,
             request: None,
             recorded: None,
+            id: 0,
+            editing: false,
             round: None,
         };
         let to = request.from.clone();
@@ -2001,6 +2033,8 @@ impl Room {
                 depth: (depth + 1).min(MAX_DEPTH),
                 request: None,
                 recorded: None,
+                id: 0,
+                editing: false,
                 round: None,
             };
             self.enqueue(&to, delivery, false);

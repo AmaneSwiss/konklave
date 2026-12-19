@@ -56,6 +56,27 @@ pub enum UiCommand {
         #[serde(default)]
         images: Vec<ImageId>,
     },
+    /// Holds back a waiting message while the human changes it.
+    EditWaiting {
+        agent: String,
+        id: u64,
+    },
+    /// Ends that. Without a `text`, the message stays as it was.
+    SaveWaiting {
+        agent: String,
+        id: u64,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    RemoveWaiting {
+        agent: String,
+        id: u64,
+    },
+    /// Delivers a waiting message into the running turn.
+    SendWaiting {
+        agent: String,
+        id: u64,
+    },
     AnswerApproval {
         agent: String,
         id: String,
@@ -691,6 +712,10 @@ impl Hub {
                 let (blind, replies) = (self.settings.round_blind, self.settings.round_replies);
                 self.room.human_round(now(), &agents, &text, images, blind, replies)
             }
+            UiCommand::EditWaiting { agent, id } => self.room.edit_waiting(&agent, id),
+            UiCommand::SaveWaiting { agent, id, text } => self.room.save_waiting(now(), &agent, id, text),
+            UiCommand::RemoveWaiting { agent, id } => self.room.remove_waiting(now(), &agent, id),
+            UiCommand::SendWaiting { agent, id } => self.room.send_waiting(now(), &agent, id),
             UiCommand::AnswerApproval { agent, id, allow } => self.room.answer_approval(now(), &agent, &id, allow),
             UiCommand::SettleChanges { id, accept } => {
                 self.room.may_settle(id, accept, None)?;

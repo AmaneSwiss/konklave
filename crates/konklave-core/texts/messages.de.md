@@ -45,6 +45,18 @@ Neue Sitzung: {name} kennt das bisherige Gespräch nicht mehr.
 ## input.empty
 Die Nachricht ist leer.
 
+## waiting.gone
+Diese Nachricht wartet nicht mehr.
+
+## waiting.halted
+Alles ist angehalten. Wähle zuerst «Weiter».
+
+## waiting.approval
+{name} wartet auf eine Freigabe. Beantworte zuerst diese.
+
+## waiting.withdrawn
+Die letzte Nachricht im laufenden Turn hat {name} nicht erreicht, und du hast sie gelöscht.
+
 ## round.nobody
 Wähle mindestens ein Modell aus.
 

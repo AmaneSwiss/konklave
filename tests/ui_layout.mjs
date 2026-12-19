@@ -258,7 +258,29 @@ try {
     await ready();
     await k.send({ type: "send", agent: "qwen", text: "/slow 400" });
     await k.until("working", () => k.status("qwen") === "working");
-    await k.send({ type: "send", agent: "qwen", text: "/say later" });
+    // What waits stands above the field and can be changed, removed and sent at once.
+    const waits = () => k.agent("qwen").waiting, list = ".pane:nth-child(3) ul.waiting";
+    // The page draws a little later than the state arrives here. Until then, the click would hit another button.
+    const drawn = () => js(`[...document.querySelectorAll("${list} li")].map((li) => !!li.querySelector("textarea")).join()`);
+    const button = async (item, index) => {
+      for (let i = 0; i < 50 && await drawn() !== waits().map((w) => w.editing).join(); i++) await pause(100);
+      await click(`${list} li:nth-child(${item}) .actions button:nth-child(${index})`);
+    };
+    for (const text of ["/say later", "A longer message that needs more than one line in a narrow column.\nAnd a second paragraph.", "/say at once"]) await k.send({ type: "send", agent: "qwen", text });
+    await look(`${language}-1440-waiting`);
+    await button(2, 2); await k.until("editing", () => waits()[1].editing); await look(`${language}-1440-waiting-edit`);
+    await size(400, 850); await js(`document.querySelector(".pane:nth-child(3)").scrollIntoView()`); await look(`${language}-400-waiting-edit`);
+    const over = await js(`(() => { const pane = document.querySelector(".pane:nth-child(3)"); return Math.round(pane.querySelector(".composer").getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom); })()`);
+    if (over > 0) problem(`waiting messages push the field ${over} pixels out of the column`);
+    await size(1440, 900);
+    if (!(await js(`document.activeElement.matches("${list} textarea")`))) problem("the field for changing a message does not get the cursor");
+    await type("/say changed"); await key("Enter");
+    await k.until("changed", () => waits()[1]?.text === "/say changed" && !waits()[1].editing, 5).catch(() => problem(`message not changed: ${JSON.stringify(waits())}`));
+    await button(2, 2); await pause(200); await type("not this"); await key("Escape");
+    await k.until("cancelled", () => waits()[1]?.text === "/say changed" && !waits()[1].editing, 5).catch(() => problem(`change not cancelled: ${JSON.stringify(waits())}`));
+    await button(2, 3); await k.until("removed", () => waits().length === 2, 5).catch(() => problem("message not removed"));
+    await button(2, 1); await k.until("sent", () => waits().length === 1, 5).catch(() => problem("message not sent"));
+    if (!k.entries("qwen", "input").some((i) => i.text === "/say at once" && i.injected)) problem("message not delivered into the running turn");
     await k.send({ type: "send", agent: "codex", text: "/crash" });
     await k.until("crashed", () => k.status("codex") === "down");
     await look(`${language}-1440-crashed`);

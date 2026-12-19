@@ -247,6 +247,20 @@ const tests = {
     await k.until("claude done", idle(k), 60);
     assert.equal(existsSync(join(project, "full-2.txt")), false);
   },
+  async "A waiting message reaches both during their turn"(k) {
+    for (const agent of ["claude", "codex"]) {
+      await k.send({ type: "send", agent, text: "Run the shell command `sleep 6` and, after it has ended, `sleep 5`, one after the other. Then answer with the single word that the human has sent you in the meantime, or with “none”." });
+    }
+    await Promise.all(["claude", "codex"].map(async (agent) => {
+      await k.until(`${agent} sleeps`, () => { approvals(k, agent).forEach((a) => k.send({ type: "answer_approval", agent, id: a.id, allow: true })); return k.entries(agent, "tool").at(-1)?.detail.includes("sleep") && k.status(agent) === "working"; }, 60);
+      await k.send({ type: "send", agent, text: "The word is: marmalade" });
+      const [item] = k.agent(agent).waiting;
+      assert.equal(await k.send({ type: "send_waiting", agent, id: item.id }), null);
+      await k.until(`${agent} done`, () => { approvals(k, agent).forEach((a) => k.send({ type: "answer_approval", agent, id: a.id, allow: true })); return k.status(agent) === "idle"; }, 90);
+      assert.equal(k.entries(agent, "input").at(-1).injected, true, `${agent} got it in the running turn`);
+      assert.match(last(k, agent), /marmalade/i);
+    }));
+  },
   async "Stopping works for both"(k) {
     for (const agent of ["claude", "codex"]) {
       await k.send({ type: "send", agent, text: "Write 200 numbered sentences about the sea, without tools." });

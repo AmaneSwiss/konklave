@@ -45,6 +45,18 @@ New session: {name} no longer knows the previous conversation.
 ## input.empty
 The message is empty.
 
+## waiting.gone
+This message is no longer waiting.
+
+## waiting.halted
+Everything is stopped. Choose “Continue” first.
+
+## waiting.approval
+{name} is waiting for an approval. Answer that one first.
+
+## waiting.withdrawn
+The last message during the turn did not reach {name}, and you deleted it.
+
 ## round.nobody
 Select at least one model.
 

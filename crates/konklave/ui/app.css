@@ -218,6 +218,14 @@ figcaption { font-size: 13px; color: var(--muted); margin-top: 4px; }
 .diff-head { color: var(--muted); }
 
 .pane > .error { padding: 6px 12px; border-top: 1px solid var(--line); font-size: 13px; max-height: 8em; overflow: auto; white-space: pre-wrap; }
+/* Messages that wait until the model is done. */
+ul.waiting { flex: 0 1 auto; min-height: 0; display: grid; gap: 6px; max-height: 40%; overflow-y: auto; margin: 0; padding: 8px 12px; list-style: none; border-top: 1px solid var(--line); }
+ul.waiting:has(textarea) { max-height: 60%; }
+ul.waiting li { display: grid; gap: 6px; padding: 8px 10px; border: 1px dashed var(--strong); border-radius: 8px; }
+ul.waiting .text { max-height: 6em; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+ul.waiting .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+ul.waiting .actions button { padding: 2px 9px; font-size: 13px; }
+ul.waiting textarea { width: 100%; max-height: 200px; field-sizing: content; resize: none; padding: 6px 10px; }
 /* Message to several models at once. While the cursor is in its field, the columns are selected with a click. */
 .round { flex: none; margin: 0 8px 8px; background: var(--sheet); border: 1px solid var(--line); border-radius: 8px; }
 .round:focus-within { border-color: var(--strong); }
