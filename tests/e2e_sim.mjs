@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -510,6 +510,36 @@ try {
   assert.equal(konklave("--stop"), 0);
   k = await start(dir, [], { project });
   console.log("ok  A start leaves the terminal, a later call ends the program");
+
+  // Without a folder: the current one the first time, then the room used last, wherever the command is run.
+  await k.stop();
+  const fresh = join(dir, "fresh"), gone = join(other, "gone"), unnamed = { project: null, cwd: other };
+  mkdirSync(fresh); mkdirSync(gone);
+  const opened = async (agents, options, use) => {
+    const one = await start(fresh, agents, options), path = one.state().project;
+    if (use) assert.equal(await one.send({ type: "in_use" }), null);
+    await one.stop();
+    return path;
+  };
+  const real = (path) => realpathSync(path);
+  assert.equal(await opened(["a=sim"], unnamed, false), real(other));
+  assert.equal(await opened(["a=sim"], { project }, true), real(project));
+  assert.equal(await opened([], unnamed, false), real(project), "the room used last");
+  assert.equal(await opened(["a=sim"], { project: gone }, true), real(gone));
+  rmSync(gone, { recursive: true });
+  assert.equal(await opened([], unnamed, false), real(project), "the folder of the last one is gone");
+  // Restarting keeps the room, even if another one was used in the meantime.
+  const one = await start(fresh, [], unnamed);
+  assert.equal(await opened(["a=sim"], { project: other }, true), real(other));
+  assert.equal(await one.send({ type: "restart" }), null);
+  await new Promise((r) => setTimeout(r, 1500));
+  let anew = null;
+  for (let i = 0; i < 100 && !anew; i++) { anew = await connect(one.url, one.token).catch(() => null); if (!anew) await new Promise((r) => setTimeout(r, 200)); }
+  assert.equal(anew?.state().project, real(project));
+  await anew.send({ type: "quit" });
+  await one.exited;
+  console.log("ok  Without a folder, the room used last opens");
+  k = await start(dir, [], { project });
 
   assert.equal(k.state().autostart, false);
   assert.equal(await k.send({ type: "set_autostart", on: true }), null);

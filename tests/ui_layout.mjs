@@ -124,6 +124,14 @@ try {
   await size(1440, 900);
   await cdp("Page.navigate", { url: k.url.href });
   await pause(1200);
+  // The window tells that this room is in use, so that a start without a folder finds it.
+  const { DatabaseSync } = await import("node:sqlite");
+  const database = new DatabaseSync(join(dir, "konklave.db"), { readOnly: true });
+  const used_at = () => database.prepare("SELECT max(used_at) AS at FROM rooms").get().at;
+  const at_first = used_at();
+  await js(`dispatchEvent(new Event("focus"))`); await pause(200);
+  if (!at_first || used_at() <= at_first) problem(`the room is not noted as used: ${[at_first, used_at()]}`);
+  database.close();
   // The program names "Thinker" first. The first and the last entry are not models.
   const models = await js(`[...document.querySelector("select.model").options].slice(1, -1).map((o) => o.text).join()`);
   if (models !== "Quick,Thinker") problem(`models not in alphabetical order: ${models}`);

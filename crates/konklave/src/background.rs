@@ -54,8 +54,8 @@ impl Control {
 }
 
 /// Starts this program once more, with the same arguments, but without a terminal. `log` receives its
-/// messages if the system keeps none.
-pub fn detach(log: &Path, window: bool) -> Result<Child> {
+/// messages if the system keeps none. `folder`: of the room, if the arguments do not name it.
+pub fn detach(log: &Path, window: bool, folder: Option<&Path>) -> Result<Child> {
     let own = ["--background", "--no-daemon", "--detached", "--no-update", "--no-open"];
     let mut command = Command::new(std::env::current_exe()?);
     // In front, because after a "--" they would be folders.
@@ -63,6 +63,7 @@ pub fn detach(log: &Path, window: bool) -> Result<Child> {
     if !window {
         command.arg("--no-open");
     }
+    command.args(folder);
     command.args(std::env::args_os().skip(1).filter(|arg| !own.iter().any(|flag| arg == flag)));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(messages(log)?);
     apart(&mut command);
@@ -70,11 +71,11 @@ pub fn detach(log: &Path, window: bool) -> Result<Child> {
 }
 
 /// Starts the program anew, after this one has let go of the room. `log`: this one runs without a terminal, and
-/// so will the new one. Open windows find the new one by themselves, so it opens none.
-pub fn relaunch(program: &Path, log: Option<&Path>) -> Result<()> {
-    let Some(log) = log else { return crate::update::restart(program, &["--no-open"]) };
+/// so will the new one. Open windows find the new one by themselves, so it opens none. `folder`: as with [`detach`].
+pub fn relaunch(program: &Path, log: Option<&Path>, folder: Option<&Path>) -> Result<()> {
+    let Some(log) = log else { return crate::update::restart(program, &["--no-open"], folder) };
     let mut command = Command::new(program);
-    command.arg("--no-open").args(std::env::args_os().skip(1).filter(|arg| arg != "--no-open"));
+    command.arg("--no-open").args(folder).args(std::env::args_os().skip(1).filter(|arg| arg != "--no-open"));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(messages(log)?);
     apart(&mut command);
     command.spawn()?;

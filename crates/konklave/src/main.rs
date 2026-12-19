@@ -39,16 +39,16 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::sleep;
 use trees::Trees;
 
-/// Opens a room for a project.
+/// Opens a room for a project. Without a folder, it is the room that was used last.
 ///
 /// The first start creates the agents claude and codex as co-agents. From then on Konklave remembers
 /// agents, roles, history and sessions per project folder.
 #[derive(Parser)]
 #[command(version = update::version())]
 struct Args {
-    /// Project folder in which the models work
-    #[arg(default_value = ".")]
-    project: PathBuf,
+    /// Project folder in which the models work [default: the room used last. If there is none yet, or with --agent,
+    /// the current folder]
+    project: Option<PathBuf>,
     /// Agent for a new room, can be repeated. Harness is claude, codex, antigravity, opencode, abacus or sim,
     /// EFFORT the reasoning effort, for example codex=codex:gpt-6-luna@low
     #[arg(long = "agent", value_name = "NAME=HARNESS[:MODEL][@EFFORT]", value_parser = parse_agent)]
@@ -106,17 +106,28 @@ async fn main() -> Result<()> {
 async fn run(args: Args) -> Result<()> {
     set_ui_language(settings::system_language());
 
-    let project =
-        real_path(&args.project).with_context(|| human!("start.no_project", path = args.project.display()))?;
-    if !project.is_dir() {
-        bail!(human!("start.no_folder", path = project.display()));
-    }
     let data_dir = match args.data_dir.clone() {
         // The programs run in the folder of the project and get paths below this one.
         Some(dir) => std::path::absolute(dir)?,
         None => default_data_dir()?,
     };
     private_dir(&data_dir)?;
+    let database = data_dir.join("konklave.db");
+    let folder = match &args.project {
+        Some(folder) => folder.clone(),
+        // Models are named for a new room, so the last one is not meant.
+        None if !args.agents.is_empty() => ".".into(),
+        None => {
+            let used = store::used_rooms(&database)?.into_iter().map(PathBuf::from);
+            used.into_iter().find(|folder| folder.is_dir()).unwrap_or_else(|| ".".into())
+        }
+    };
+    let project = real_path(&folder).with_context(|| human!("start.no_project", path = folder.display()))?;
+    if !project.is_dir() {
+        bail!(human!("start.no_folder", path = project.display()));
+    }
+    // Whatever starts this room anew has to name it: by then, another one may be the last.
+    let unnamed = args.project.is_none().then(|| project.clone());
     let room = room_folder(&project);
     let control_file = runtime_base(&data_dir).join("konklave-control").join(format!("{room}.json"));
     let Some(lock) = lock_room(&data_dir, &project)? else {
@@ -126,7 +137,7 @@ async fn run(args: Args) -> Result<()> {
         say(&human!("start.not_running"));
         return Ok(());
     }
-    let store = Store::open(&data_dir.join("konklave.db"), &project.to_string_lossy())?;
+    let store = Store::open(&database, &project.to_string_lossy())?;
     let settings = store.settings()?;
     set_ui_language(settings.ui_language());
     if settings.auto_update
@@ -135,7 +146,7 @@ async fn run(args: Args) -> Result<()> {
     {
         // The new program opens the same room.
         drop((store, lock));
-        return update::restart(&program, &[]);
+        return update::restart(&program, &[], unnamed.as_deref());
     }
     let room_dir = data_dir.join("rooms").join(&room);
     let trees = Trees::new(project.clone(), room_dir.join("worktrees"));
@@ -145,7 +156,7 @@ async fn run(args: Args) -> Result<()> {
         let log = room_dir.join("background.log");
         let _ = fs::remove_file(&control_file);
         drop((store, lock));
-        let mut process = background::detach(&log, !args.no_open)?;
+        let mut process = background::detach(&log, !args.no_open, unnamed.as_deref())?;
         // The process that keeps running writes this file as soon as it listens.
         for _ in 0..80 {
             if control_file.is_file() {
@@ -337,7 +348,7 @@ async fn run(args: Args) -> Result<()> {
     let program = if mode == web::RESTART_UPDATED { update::install() } else { None };
     Control { port, secret: ui_token }.write(&restart_file)?;
     let log = room_dir.join("background.log");
-    background::relaunch(&program.unwrap_or(own), args.detached.then_some(log.as_path()))
+    background::relaunch(&program.unwrap_or(own), args.detached.then_some(log.as_path()), unnamed.as_deref())
 }
 
 /// Shows a folder in the file manager of the system.

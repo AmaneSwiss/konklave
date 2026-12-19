@@ -26,9 +26,9 @@ export async function cleanUp(...dirs) {
 export const homeOf = (home) => ({ HOME: home, USERPROFILE: home, CODEX_HOME: undefined, CLAUDE_CONFIG_DIR: undefined, XDG_DATA_HOME: undefined });
 
 /** With `home`, the programs find an empty home folder, and no chats of whoever runs the test. */
-export async function start(dataDir, agents, { project = dataDir, language = "en_US.UTF-8", bin = BIN, update = false, home = null } = {}) {
-  const args = ["--no-daemon", "--no-open", ...update ? [] : ["--no-update"], "--data-dir", dataDir, project, ...agents.flatMap((a) => ["--agent", a])];
-  const process_ = spawn(bin, args, { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, LANGUAGE: "", LC_ALL: language, ...home ? homeOf(home) : {} } });
+export async function start(dataDir, agents, { project = dataDir, cwd, language = "en_US.UTF-8", bin = BIN, update = false, home = null } = {}) {
+  const args = ["--no-daemon", "--no-open", ...update ? [] : ["--no-update"], "--data-dir", dataDir, ...project ? [project] : [], ...agents.flatMap((a) => ["--agent", a])];
+  const process_ = spawn(bin, args, { cwd, stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, LANGUAGE: "", LC_ALL: language, ...home ? homeOf(home) : {} } });
   running.add(process_);
   process_.on("exit", () => running.delete(process_));
   let text = "";

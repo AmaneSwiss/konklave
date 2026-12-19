@@ -214,6 +214,8 @@ pub enum UiCommand {
         #[serde(default)]
         notify: bool,
     },
+    /// The human has opened a window of this room, or turned to it. A start without a folder opens the last such room.
+    InUse,
     /// Asks every open window to move to the middle of its screen.
     CenterWindow,
     /// Asks every open window to close, because a new one takes its place.
@@ -903,6 +905,7 @@ impl Hub {
                 });
                 Ok(())
             }
+            UiCommand::InUse => self.store.save_used(now()).map_err(|e| format!("{e:#}")),
             UiCommand::CenterWindow => {
                 self.publish(json!({"type": "center"}));
                 Ok(())

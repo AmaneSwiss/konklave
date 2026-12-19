@@ -91,7 +91,8 @@ in further models, and under *Roles* you set who works for whom.
 Windows) or run the same command once more. To stop it, choose *Quit Konklave* in the menu of the icon or in the settings,
 or run `konklave --stop ~/projects/myproject`.
 
-Konklave remembers models, roles and dialogs per project folder and continues there at the next start.
+Konklave remembers models, roles and dialogs per project folder and continues there at the next start. Without a folder,
+`konklave` opens the room you used last, and the very first time the current folder. For the current folder, run `konklave .`.
 
 To look around without using any quota, start it with simulated models:
 

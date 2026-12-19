@@ -83,11 +83,15 @@ pub fn install() -> Option<PathBuf> {
     }
 }
 
-/// Hands over to the new program, with the same arguments and `more`.
-pub fn restart(program: &Path, more: &[&str]) -> Result<()> {
+/// Hands over to the new program, with the same arguments and `more`. `folder`: of the room, if the arguments do not
+/// name it.
+pub fn restart(program: &Path, more: &[&str], folder: Option<&Path>) -> Result<()> {
     let added = [&["--no-update"], more].concat();
     let mut command = Command::new(program);
-    command.args(&added).args(std::env::args_os().skip(1).filter(|arg| !added.iter().any(|flag| arg == flag)));
+    command
+        .args(&added)
+        .args(folder)
+        .args(std::env::args_os().skip(1).filter(|arg| !added.iter().any(|flag| arg == flag)));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

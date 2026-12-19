@@ -27,8 +27,11 @@ CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), valu
 ";
 
 /// Columns that do not exist yet in older files.
-const ADDED: [(&str, &str, &str); 2] =
-    [("rooms", "servers", "TEXT NOT NULL DEFAULT '[]'"), ("rooms", "pending", "TEXT NOT NULL DEFAULT '{}'")];
+const ADDED: [(&str, &str, &str); 3] = [
+    ("rooms", "servers", "TEXT NOT NULL DEFAULT '[]'"),
+    ("rooms", "pending", "TEXT NOT NULL DEFAULT '{}'"),
+    ("rooms", "used_at", "INTEGER NOT NULL DEFAULT 0"),
+];
 
 pub struct Store {
     db: Connection,
@@ -62,19 +65,35 @@ pub struct SavedAgent {
     pub session_id: Option<String>,
 }
 
+/// Folders of the rooms that a human has used, the last one first.
+pub fn used_rooms(file: &Path) -> Result<Vec<String>> {
+    // Rooms from before this was noted have only their entries to go by.
+    let sql = "SELECT path, coalesce((SELECT max(at) FROM records WHERE room = path), 0) AS entry FROM rooms
+               WHERE used_at > 0 OR entry > 0 ORDER BY used_at DESC, entry DESC";
+    let db = connect(file)?;
+    let mut query = db.prepare(sql)?;
+    let rooms = query.query_map([], |r| r.get(0))?;
+    Ok(rooms.collect::<Result<_, _>>()?)
+}
+
+fn connect(file: &Path) -> Result<Connection> {
+    let db = Connection::open(file)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.execute_batch(SCHEMA)?;
+    for (table, column, kind) in ADDED {
+        let sql = "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2";
+        if db.query_row(sql, [table, column], |r| r.get::<_, i64>(0))? == 0 {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    Ok(db)
+}
+
 impl Store {
     pub fn open(file: &Path, room: &str) -> Result<Self> {
-        let db = Connection::open(file)?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "NORMAL")?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch(SCHEMA)?;
-        for (table, column, kind) in ADDED {
-            let sql = "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2";
-            if db.query_row(sql, [table, column], |r| r.get::<_, i64>(0))? == 0 {
-                db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
-            }
-        }
+        let db = connect(file)?;
         db.execute("INSERT OR IGNORE INTO rooms (path) VALUES (?1)", [room])?;
         Ok(Store { db, room: room.to_owned() })
     }
@@ -90,6 +109,12 @@ impl Store {
     pub fn save_relations(&self, relations: &Relations) -> Result<()> {
         let text = serde_json::to_string(relations)?;
         self.db.execute("UPDATE rooms SET relations = ?2 WHERE path = ?1", params![self.room, text])?;
+        Ok(())
+    }
+
+    /// The human has this room in front of them.
+    pub fn save_used(&self, now: Millis) -> Result<()> {
+        self.db.execute("UPDATE rooms SET used_at = ?2 WHERE path = ?1", params![self.room, now])?;
         Ok(())
     }
 
@@ -333,4 +358,32 @@ pub const COLUMN: &str = "room";
 /// Names the dialog with an agent across all rooms. No name of an agent contains a line break.
 pub fn column_id(room: &str, agent: &str) -> String {
     format!("{room}\n{agent}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use konklave_core::Entry;
+
+    #[test]
+    fn the_room_used_last_comes_first() {
+        let file = std::env::temp_dir().join(format!("konklave-used-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert!(used_rooms(&file).unwrap().is_empty());
+        let room = |name: &str| Store::open(&file, name).unwrap();
+        let entry =
+            |seq, at| Record { seq, agent: "a".into(), turn: 1, at, entry: Entry::Message { text: "x".into() } };
+        room("/only-started");
+        room("/old").save_record(&entry(1, 10)).unwrap();
+        room("/newer").save_record(&entry(1, 20)).unwrap();
+        assert_eq!(used_rooms(&file).unwrap(), ["/newer", "/old"], "from before it was noted");
+        room("/first").save_used(5).unwrap();
+        room("/second").save_used(6).unwrap();
+        assert_eq!(used_rooms(&file).unwrap(), ["/second", "/first", "/newer", "/old"]);
+        room("/first").save_used(7).unwrap();
+        assert_eq!(used_rooms(&file).unwrap()[0], "/first");
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
+    }
 }

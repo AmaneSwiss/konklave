@@ -42,12 +42,22 @@ function connect() {
   };
 }
 
+// A start without a folder opens the room that was used last: the one whose window was opened or got the focus last.
+// A window that only finds its program again does not count.
+const inUse = {
+  known: false,
+  tell() { if (store.connected) send({ type: "in_use" }); },
+  first() { if (!this.known) { this.known = true; this.tell(); } },
+};
+addEventListener("focus", () => inUse.tell());
+
 function receive(message) {
   switch (message.type) {
     case "denied": store.denied = true; sessionStorage.removeItem("token"); break;
     case "token": sessionStorage.token = message.token; break;
     case "snapshot":
       store.connected = true;
+      inUse.first();
       store.records = new Map();
       store.live = {};
       message.records.forEach(addRecord);
