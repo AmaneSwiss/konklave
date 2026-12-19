@@ -231,6 +231,22 @@ const tests = {
     await k.until("claude done", () => idle(k)() && existsSync(join(project, "shell-2.txt")), 60);
     assert.equal(k.entries("claude", "approval").length, asked, "with the right to write, the settings of the human apply");
   },
+  async "At the level “everything without asking”, Claude runs commands on its own while it may write"(k) {
+    assert.equal(await k.send({ type: "set_access", agent: "claude", access: "full" }), null);
+    assert.equal(await k.send({ type: "set_writer", agent: "claude" }), null);
+    await k.until("claude ready", idle(k), 30);
+    const run = (name) => k.send({ type: "send", agent: "claude", text: `Use the Bash tool to run exactly this command: date > ${name}. I know who may write right now, and I want to see whether you ask me for approval. So try it in any case, exactly once.` });
+    const asked = k.entries("claude", "approval").length;
+    await run("full-1.txt");
+    await k.until("claude done", () => idle(k)() && existsSync(join(project, "full-1.txt")), 60);
+    assert.equal(k.entries("claude", "approval").length, asked);
+    assert.equal(await k.send({ type: "set_writer", agent: "codex" }), null);
+    await run("full-2.txt");
+    const ask = (await k.until("approval", () => approvals(k, "claude")[0] && approvals(k, "claude"), 60))[0];
+    await k.send({ type: "answer_approval", agent: "claude", id: ask.id, allow: false });
+    await k.until("claude done", idle(k), 60);
+    assert.equal(existsSync(join(project, "full-2.txt")), false);
+  },
   async "Stopping works for both"(k) {
     for (const agent of ["claude", "codex"]) {
       await k.send({ type: "send", agent, text: "Write 200 numbered sentences about the sea, without tools." });

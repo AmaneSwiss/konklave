@@ -241,7 +241,8 @@ async fn start(
     let (sandbox, approval) = match launch.access {
         Access::Read => ("read-only", "never"),
         Access::Ask => ("workspace-write", "on-request"),
-        Access::Auto => ("workspace-write", "never"),
+        // The sandbox stays: inside it, Codex never asks anyway.
+        Access::Auto | Access::Full => ("workspace-write", "never"),
     };
     let mut params = json!({
         "cwd": launch.cwd,

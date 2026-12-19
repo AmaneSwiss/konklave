@@ -114,7 +114,7 @@ impl Room {
         if accept && !agent.and_then(|a| a.turn.as_ref()).is_some_and(|t| t.write) {
             return Err(prompt!(lang, "changes.no_right"));
         }
-        if accept && agent.is_some_and(|a| a.spec.access != Access::Auto) {
+        if accept && agent.is_some_and(|a| !a.spec.access.unattended()) {
             let line = |f: &FileChange| match (f.added, f.removed) {
                 (Some(added), Some(removed)) => format!("{} +{added} −{removed}", f.path),
                 _ => f.path.clone(),

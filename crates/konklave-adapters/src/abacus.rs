@@ -515,9 +515,12 @@ impl State {
             // The CLI names the path the way the model wrote it. It resolves it from the start folder.
             let absolute = path.filter(|p| !p.starts_with('~')).map(|p| self.launch.cwd.join(p));
             let project = inside(&self.launch.cwd, absolute.as_ref().and_then(|p| p.to_str()));
-            if self.launch.access == Access::Auto && ordinary && project {
+            if self.launch.access.unattended() && ordinary && project {
                 return (vec![], Some(decision(&id, None)));
             }
+        }
+        if self.launch.access == Access::Full && self.write {
+            return (vec![], Some(decision(&id, None)));
         }
         let mut detail = request["command"].as_str().map_or_else(|| describe(&tool["args"]), str::to_owned);
         let extra =
@@ -713,6 +716,11 @@ mod tests {
         assert!(
             matches!(&events[0], AgentEvent::ApprovalRequested { detail, .. } if detail.contains("Protected file"))
         );
+        s.launch.access = Access::Full;
+        let command = ask(json!({"type": "execute_command", "command": "touch x"}));
+        assert_eq!(s.line(&command).1.unwrap()["response"]["response"]["decision"], "accept");
+        s.write = false;
+        assert!(s.line(&command).1.is_none(), "without the right to write, the human decides");
     }
 
     #[test]

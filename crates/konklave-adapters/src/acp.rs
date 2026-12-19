@@ -301,6 +301,7 @@ async fn start(
         agent,
         session: session.clone(),
         read_only: launch.access == Access::Read,
+        full: launch.access == Access::Full,
         project: launch.cwd.clone(),
         copies: launch.copies.clone(),
         shared: launch.images.shared().to_owned(),
@@ -445,6 +446,8 @@ struct State {
     session: String,
     /// The human gave this agent no right to write at all.
     read_only: bool,
+    /// With the right to write, nothing goes to the human.
+    full: bool,
     project: PathBuf,
     /// Folder that holds the own copies of the project.
     copies: PathBuf,
@@ -698,7 +701,7 @@ impl State {
             "execute" | "fetch" => None,
             _ => None,
         };
-        if let Some(allow) = allow {
+        if let Some(allow) = allow.or((self.full && self.write).then_some(true)) {
             return (vec![], vec![verdict(request, options, allow)]);
         }
         let mut events = self.tool(call, true);
@@ -959,6 +962,13 @@ mod tests {
         assert!(chosen(&ask(&mut s, 7, "read", Some(&outside))).is_none());
         assert!(chosen(&ask(&mut s, 8, "execute", Some(&project))).is_none(), "commands always ask");
         assert!(chosen(&ask(&mut s, 9, "edit", None)).is_none(), "without a path, nothing is safe");
+
+        s.full = true;
+        assert_eq!(chosen(&ask(&mut s, 13, "execute", Some(&project))), Some("yes"));
+        assert_eq!(chosen(&ask(&mut s, 14, "edit", Some(&outside))), Some("yes"));
+        s.write = false;
+        assert!(chosen(&ask(&mut s, 15, "execute", Some(&project))).is_none(), "somebody else may be writing");
+        (s.full, s.write) = (false, true);
 
         let tree = root("copies").join("7");
         s.tree = Some(tree.clone());

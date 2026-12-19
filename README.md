@@ -145,7 +145,9 @@ konklave /tmp --agent a=sim --agent b=sim
   30 wake-ups per input Konklave stops and asks. You can change the number.
 - **Data flow:** whatever a model reads in its column can also reach the providers of the other models through them.
   You can hide individual dialogs.
-- **Approvals** are only ever answered by you, never by another model.
+- **Approvals** are only ever answered by you, never by another model. If a model should stop asking, choose
+  “Everything without asking” under “Maximum permissions” in the menu of its column. While it holds the right to write,
+  it then also runs commands unseen. Codex stays in its sandbox, but nothing confines the others to the project.
 - **API keys:** for your own endpoints, Konklave remembers address and key when you add the model. They are in
   `endpoints.json` next to the settings, unencrypted and readable only by your user. *Reset to default* in the form
   deletes them. The key is only sent to the address you entered it for. A model that runs on this endpoint and may

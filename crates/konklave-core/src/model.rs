@@ -23,6 +23,15 @@ pub enum Access {
     Ask,
     /// Write in the project without asking.
     Auto,
+    /// Never ask while holding the write permission, not even before commands.
+    Full,
+}
+
+impl Access {
+    /// Files in the project may be changed without asking.
+    pub fn unattended(self) -> bool {
+        matches!(self, Access::Auto | Access::Full)
+    }
 }
 
 /// Model and effort. Empty means: whatever is set in the program itself.

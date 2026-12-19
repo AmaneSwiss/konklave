@@ -22,6 +22,9 @@ const WRITING_TOOLS: [&str; 3] = ["Write", "Edit", "NotebookEdit"];
 /// Tools that run commands. Those can write as well, but nobody can tell from the outside.
 const SHELLS: [&str; 2] = ["Bash", "PowerShell"];
 
+/// Tool with which Claude asks the human something.
+const QUESTION: &str = "AskUserQuestion";
+
 const NAME: &str = "Claude Code";
 
 /// Request id for the quotas. Their answer arrives among the other lines, nobody waits for it.
@@ -472,9 +475,14 @@ impl State {
                         let why = refusal(self.language, tree);
                         return (events, Some(permission(&id, false, input, &why)));
                     }
-                    if self.access == Access::Auto && inside(&self.project, file_of(&input)) {
+                    if self.access.unattended() && inside(&self.project, file_of(&input)) {
                         return (events, Some(permission(&id, true, input, "")));
                     }
+                }
+                // Without the write permission, commands still go to the human: they could change the project while
+                // somebody else is writing. A question to the human has no answer that Konklave could give.
+                if self.access == Access::Full && self.write && tool != QUESTION {
+                    return (events, Some(permission(&id, true, input, "")));
                 }
                 events.push(AgentEvent::ApprovalRequested {
                     id: id.clone(),
@@ -793,6 +801,29 @@ mod tests {
         assert_eq!(state.line(&share).1.unwrap()["response"]["response"]["behavior"], "allow");
         state.access = Access::Read;
         assert_eq!(state.line(&share).1.unwrap()["response"]["response"]["behavior"], "deny");
+    }
+
+    #[test]
+    fn full_access_never_asks_while_holding_the_write_permission() {
+        let mut state = State { write: true, access: Access::Full, ..state() };
+        let ask = |state: &mut State, tool: &str, input: Value| {
+            let (events, answer) = state.line(&json!({"type": "control_request", "request_id": "r1", "request": {
+                "subtype": "can_use_tool", "tool_name": tool, "input": input}}));
+            assert_eq!(events.len(), usize::from(answer.is_none()));
+            answer.map(|a| a["response"]["response"]["behavior"].clone())
+        };
+        let outside = || json!({"file_path": "/elsewhere/.hidden", "content": "x"});
+        let command = || json!({"command": "cargo test"});
+        assert_eq!(ask(&mut state, "Bash", command()).unwrap(), "allow");
+        assert_eq!(ask(&mut state, "Write", outside()).unwrap(), "allow");
+        assert!(ask(&mut state, QUESTION, json!({"questions": []})).is_none(), "only the human has the answer");
+
+        state.command(AgentCommand::Rights { write: false });
+        assert!(ask(&mut state, "Bash", command()).is_none(), "somebody else may be writing");
+        assert_eq!(ask(&mut state, "Write", outside()).unwrap(), "deny");
+
+        (state.write, state.access) = (true, Access::Auto);
+        assert!(ask(&mut state, "Bash", command()).is_none());
     }
 
     #[test]

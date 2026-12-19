@@ -187,7 +187,7 @@ document.addEventListener("click", async (event) => {
 });
 
 const SYMBOLS = { starting: "…", idle: "○", working: "◐", waiting_approval: "▲", waiting_agent: "⧗", paused: "‖", down: "✕" };
-const ACCESS = ["read", "ask", "auto"];
+const ACCESS = ["read", "ask", "auto", "full"];
 /** Codex protects with a sandbox and only asks at its boundary, the others ask before every step. */
 const accessText = (access, harness) => t(`access.${access}.${harness === "codex" && access !== "read" ? "codex" : "hint"}`);
 const accessOptions = () => ACCESS.map((value) => html`<option value=${value}>${t(`access.${value}`)}</option>`);
