@@ -1,0 +1,54 @@
+name: Retry
+
+# Jobs of "Build and Release" that GitHub could not give a machine, as happens with macOS when there are too few, are
+# started again, up to five times. Jobs that ran and failed are not repeated: a failed test would only fail again.
+# A job cannot repeat itself if it never starts, and a run cannot be started again while it is still running, so this
+# is a workflow of its own. It waits for each attempt itself instead of relying on the next completion to call it.
+on:
+  workflow_run:
+    workflows: [Build and Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    # Only after the first attempt. A run that the human cancelled ends as "cancelled" and stays as it is.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    steps:
+      - name: Start the jobs without a machine again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          # Such a job ends cancelled, without a runner and without any step. Skipped jobs have no runner either.
+          stranded() {
+            gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" --jq \
+              '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and (.runner_name // "") == "") | .name] | join(", ")'
+          }
+          for attempt in 1 2 3 4 5; do
+            jobs=$(stranded)
+            if [ -z "$jobs" ]; then
+              echo "No job is waiting for a machine."
+              exit 0
+            fi
+            echo "Retry $attempt of 5: $jobs"
+            gh run rerun "$RUN" --failed --repo "$REPO"
+            # Until the new attempt has begun, the run still counts as finished.
+            sleep 30
+            gh run watch "$RUN" --repo "$REPO" --interval 60 > /dev/null
+            if [ "$(gh run view "$RUN" --repo "$REPO" --json conclusion --jq .conclusion)" = success ]; then
+              echo "Succeeded after $attempt retries."
+              exit 0
+            fi
+          done
+          jobs=$(stranded)
+          if [ -n "$jobs" ]; then
+            echo "::error::Still no machine after 5 retries: $jobs"
+            exit 1
+          fi
+          echo "Every job got a machine, but the run failed for another reason."

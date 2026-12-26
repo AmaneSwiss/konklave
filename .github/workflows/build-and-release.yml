@@ -1,0 +1,135 @@
+name: Build and Release
+
+# Runs only for a tag such as 0.1.0, and creates the release of that name. A push to main starts nothing.
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  # The version is set in Cargo.toml, the tag only triggers the release. Nothing is built if they differ.
+  version:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the version in Cargo.toml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(awk -F'"' '/^\[/ { here = $0 == "[workspace.package]" } here && /^version *=/ { print $2 }' Cargo.toml)
+          if [ "$version" != "$TAG" ]; then
+            echo "::error file=Cargo.toml::The tag is $TAG, but Cargo.toml says “$version”."
+            exit 1
+          fi
+
+  build:
+    needs: version
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Test the code
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          cargo fmt --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          node tests/locales.mjs
+      - name: Build all platforms
+        run: ./build.sh
+        env:
+          LC_ALL: C
+          # Tells the programs which release they are, so that they can update themselves.
+          KONKLAVE_VERSION: ${{ github.ref_name }}
+      - name: Test the finished program with simulated models
+        run: |
+          node tests/e2e_sim.mjs
+          node tests/e2e_app.mjs
+        env:
+          KONKLAVE_BIN: ${{ github.workspace }}/dist/konklave-linux-amd64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: konklave
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  # A broken updater could not repair itself. That is why it is tested on every kind of system before a release.
+  update:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, macos-26, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      # The annotation shows the reason without signing in, the log does not.
+      - name: Let a program update itself from a local server
+        shell: bash
+        run: |
+          node tests/e2e_update.mjs 2>&1 | tee update.log || {
+            echo "::error::$(tail -c 3000 update.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            exit 1
+          }
+      - name: Test copies of the project with the Git of this system
+        shell: bash
+        run: |
+          cargo test --locked --package konklave 2>&1 | tee test.log || {
+            echo "::error::$(tail -c 3000 test.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            exit 1
+          }
+
+  publish:
+    needs: [build, update]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: konklave
+          path: dist
+      - name: Verify and publish release assets
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          assets=(
+            konklave-darwin-{amd64,arm64}
+            konklave-linux-{amd64,arm64}
+            konklave-windows-{amd64,arm64}.exe
+          )
+          sha256sum "${assets[@]}" | diff -u SHA256SUMS -
+
+          # The human only pushes the tag. After a failed run, the release may already exist.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            # A draft until everything is there, so that nobody finds a release without programs.
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" "${assets[@]}" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false

@@ -1,0 +1,10 @@
+__pycache__/
+/dist/
+/docs/
+/target/
+/*.md
+!README.md
+*.db
+*.db-shm
+*.db-wal
+.env
