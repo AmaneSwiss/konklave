@@ -222,7 +222,7 @@ mod tests {
         let held = lock_room(&data, &two).unwrap().unwrap();
         assert!(rooms.remove_column(&two, "a").is_err(), "somebody runs it");
         drop(held);
-        rooms.remove_column(&two, "a").unwrap();
+        once_free(&human!("room.running"), || rooms.remove_column(&two, "a")).unwrap();
         let store = Store::open(&data.join("konklave.db"), &two.to_string_lossy()).unwrap();
         assert_eq!(store.writer().unwrap().as_deref(), Some("b"));
         assert_eq!(store.records().unwrap().len(), 1);
@@ -237,15 +237,18 @@ mod tests {
     }
 
     /// A program that another test starts in the meantime shares the lock until it runs, so this tries again.
-    fn clear(rooms: &Rooms, room: &Path, agent: Option<&str>) -> Result<Vec<(String, String)>> {
-        let running = human!("room.running_clear");
+    fn once_free<T>(running: &str, act: impl Fn() -> Result<T>) -> Result<T> {
         for _ in 0..100 {
-            match rooms.clear(room, agent) {
+            match act() {
                 Err(e) if e.to_string() == running => std::thread::sleep(Duration::from_millis(10)),
                 other => return other,
             }
         }
-        rooms.clear(room, agent)
+        act()
+    }
+
+    fn clear(rooms: &Rooms, room: &Path, agent: Option<&str>) -> Result<Vec<(String, String)>> {
+        once_free(&human!("room.running_clear"), || rooms.clear(room, agent))
     }
 
     /// What a room leaves behind in which a message, a question, a trigger, a wake-up and two claims were open.
