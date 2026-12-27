@@ -81,7 +81,7 @@ impl View {
     /// Takes the running text out of a state, and what only concerns the computer.
     fn slim(&mut self, state: Value) -> Map<String, Value> {
         let Value::Object(mut state) = state else { return Map::new() };
-        for key in ["sharing", "indexing", "update", "autostart", "servers"] {
+        for key in ["browser", "sharing", "indexing", "update", "autostart", "servers"] {
             state.remove(key);
         }
         for agent in state.get_mut("agents").and_then(Value::as_array_mut).into_iter().flatten() {

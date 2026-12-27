@@ -54,6 +54,7 @@ jobs:
         run: |
           node tests/e2e_sim.mjs
           node tests/e2e_app.mjs
+          node tests/e2e_browser.mjs
         env:
           KONKLAVE_BIN: ${{ github.workspace }}/dist/konklave-linux-amd64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

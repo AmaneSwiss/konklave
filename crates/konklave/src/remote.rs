@@ -49,11 +49,11 @@ pub const PORT: u16 = 7483;
 /// How long a code for pairing works.
 const CODE_LASTS: Duration = Duration::from_secs(10 * 60);
 /// A phone notices by this that the connection still stands. Messages of its own would keep it awake.
-const PING: Duration = Duration::from_secs(50);
+pub const PING: Duration = Duration::from_secs(50);
 /// Connections at the same time, those of strangers included.
 const CONNECTIONS: usize = 128;
 /// What a phone sends besides images is typed text.
-const LONGEST_MESSAGE: usize = 1 << 20;
+pub const LONGEST_MESSAGE: usize = 1 << 20;
 const LONGEST_NAME: usize = 60;
 
 /// A phone that may come in.
@@ -122,7 +122,7 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-fn checksum(bytes: &[u8]) -> String {
+pub fn checksum(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -272,7 +272,7 @@ impl Remote {
     }
 
     /// The rooms that run right now, by the name of their folder at Konklave.
-    async fn rooms(&self) -> Vec<(String, Control)> {
+    pub async fn rooms(&self) -> Vec<(String, Control)> {
         let files = fs::read_dir(&self.controls).into_iter().flatten().flatten();
         let mut rooms = Vec::new();
         for file in files {
@@ -291,7 +291,7 @@ impl Remote {
         rooms
     }
 
-    async fn room(&self, id: &str) -> Option<Control> {
+    pub async fn room(&self, id: &str) -> Option<Control> {
         self.rooms().await.into_iter().find(|(known, _)| known == id).map(|(_, control)| control)
     }
 }
@@ -307,7 +307,7 @@ fn encoded(text: &str) -> String {
 }
 
 /// Addresses of this computer that others can reach, the one it uses itself first.
-fn addresses() -> Vec<IpAddr> {
+pub fn addresses() -> Vec<IpAddr> {
     let reachable = |ip: &IpAddr| match ip {
         IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
         IpAddr::V6(ip) => !ip.is_loopback() && (ip.segments()[0] & 0xffc0) != 0xfe80,
@@ -380,7 +380,7 @@ pub async fn run(remote: Remote, hub: mpsc::UnboundedSender<HubMessage>) {
         }
         if let Some(at) = wanted.filter(|_| gate.is_none()) {
             if lock.is_none() {
-                lock = attend(&remote.dir);
+                lock = attend(&remote.dir, "remote-door.lock");
             }
             if lock.is_some() {
                 let opened = open(&remote, at, seen.clone()).await;
@@ -407,8 +407,8 @@ pub async fn run(remote: Remote, hub: mpsc::UnboundedSender<HubMessage>) {
 }
 
 /// `None`: another room already takes care of the door.
-fn attend(dir: &Path) -> Option<File> {
-    let file = File::create(dir.join("remote-door.lock")).ok()?;
+pub fn attend(dir: &Path, lock: &str) -> Option<File> {
+    let file = File::create(dir.join(lock)).ok()?;
     match file.try_lock() {
         Ok(()) => Some(file),
         Err(TryLockError::WouldBlock) => None,
@@ -749,6 +749,11 @@ async fn from_room(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(control) = door.remote.room(room).await else { return StatusCode::NOT_FOUND.into_response() };
+    answer_of(&control, method, path, body).await
+}
+
+/// Asks the web server of a room, and passes on what it says.
+pub async fn answer_of(control: &Control, method: &str, path: &str, body: &[u8]) -> Response {
     match control.request(method, path, body).await {
         Ok((status, kind, body)) => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);

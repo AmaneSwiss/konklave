@@ -687,6 +687,27 @@ Wähle eine Möglichkeit oder schreibe eine eigene Antwort.
 ## decider.helper
 {name} ist ein Helfer und kann nicht entscheiden.
 
+## browser.bad_names
+Bitte nur Namen oder Adressen, mit Leerzeichen getrennt, zum Beispiel konklave.example.org.
+
+## browser.login_half
+Für eine Anmeldung braucht es Benutzername und Passwort. Lass beide Felder leer, wenn keine nötig sein soll.
+
+## browser.login_long
+Benutzername und Passwort dürfen höchstens {max} Zeichen lang sein.
+
+## browser.unknown_name
+Konklave kennt sich nicht unter dem Namen «{name}». Öffne es über die IP-Adresse und trage den Namen in den Einstellungen unter «Im Browser» ein.
+
+## browser.no_room
+Dieser Raum läuft gerade nicht. Starte ihn auf dem Computer mit Konklave.
+
+## start.browser
+Im Browser: {urls}
+
+## start.browser_open
+Achtung: Ohne Anmeldung kann jeder, der diesen Computer im Netz erreicht, Konklave bedienen und hier Befehle ausführen. Benutzername und Passwort setzt du in den Einstellungen unter «Im Browser». Mit --listen 127.0.0.1 bleibt es bei diesem Computer.
+
 ## remote.bad_address
 Das ist keine IP-Adresse. 0.0.0.0 steht für alle Adressen dieses Computers.
 

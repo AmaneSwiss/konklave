@@ -799,6 +799,7 @@ dependencies = [
  "ksni",
  "qrcodegen",
  "rcgen",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

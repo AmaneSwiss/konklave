@@ -1,6 +1,8 @@
-//! Web server: interface, WebSocket and MCP endpoint, only on 127.0.0.1.
+//! Web server of a room: interface, WebSocket and MCP endpoint, only on 127.0.0.1. Other computers come in through the
+//! doors in [`crate::remote`] and [`crate::browser`].
 
 use crate::appearance::system_mode;
+use crate::browser::Browser;
 use crate::hub::{HubMessage, PAGE, Tokens, UiCommand};
 use crate::settings::Mode;
 use crate::{icon, mcp, phone};
@@ -44,6 +46,10 @@ pub struct App {
     pub restart: Arc<AtomicU8>,
     /// How many windows are connected.
     pub windows: Arc<AtomicUsize>,
+    /// The way in for ordinary browsers.
+    pub browser: Browser,
+    /// Name of this room there.
+    pub room: Arc<str>,
 }
 
 pub const RESTART: u8 = 1;
@@ -60,9 +66,10 @@ macro_rules! asset {
     };
 }
 
-pub fn router(app: App) -> Router {
+/// What belongs to the program and is the same in every room.
+pub fn assets<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
-        .route("/", get(index))
+        .route("/login.js", asset!("login.js", "text/javascript; charset=utf-8"))
         .route("/app.js", asset!("app.js", "text/javascript; charset=utf-8"))
         .route("/texts.js", asset!("texts.js", "text/javascript; charset=utf-8"))
         .route("/lang/de.js", asset!("lang/de.js", "text/javascript; charset=utf-8"))
@@ -73,6 +80,12 @@ pub fn router(app: App) -> Router {
         .route("/vendor/marked.js", asset!("vendor/marked.js", "text/javascript; charset=utf-8"))
         .route("/vendor/purify.js", asset!("vendor/purify.js", "text/javascript; charset=utf-8"))
         .route("/icon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], icon::svg()) }))
+}
+
+pub fn router(app: App) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .merge(assets())
         .route("/ws", get(socket))
         .route("/mcp", post(mcp::handle))
         .route("/image", post(add_image).layer(DefaultBodyLimit::max(MAX_BYTES + 1)))
@@ -84,8 +97,12 @@ pub fn router(app: App) -> Router {
 
 /// The page carries language and colors from the first frame, otherwise it would flash in the wrong mode.
 async fn index(State(app): State<App>) -> Response {
+    dressed(&app.hub, include_str!("../ui/index.html")).await
+}
+
+pub async fn dressed(hub: &mpsc::UnboundedSender<HubMessage>, page: &str) -> Response {
     let (answer, result) = oneshot::channel();
-    let _ = app.hub.send(HubMessage::Settings { answer });
+    let _ = hub.send(HubMessage::Settings { answer });
     let mut settings = result.await.unwrap_or_default();
     if settings.mode == Mode::System {
         settings.mode = system_mode();
@@ -94,7 +111,7 @@ async fn index(State(app): State<App>) -> Response {
     let text = |key: &str| settings[key].as_str().unwrap_or_default().to_owned();
     let lang = ui_language().tag();
     let root = format!("<html lang=\"{lang}\" data-mode=\"{}\" data-theme=\"{}\">", text("mode"), text("theme"));
-    Html(include_str!("../ui/index.html").replacen("<html lang=\"en\">", &root, 1)).into_response()
+    Html(page.replacen("<html lang=\"en\">", &root, 1)).into_response()
 }
 
 /// Rejects requests that a foreign website sends through the browser.
@@ -110,7 +127,10 @@ async fn guard(State(app): State<App>, request: Request, next: Next) -> Response
     if !host_ok || !origin_ok {
         return (StatusCode::FORBIDDEN, "Local access only").into_response();
     }
-    let mut response = next.run(request).await;
+    with_headers(next.run(request).await)
+}
+
+pub fn with_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -149,7 +169,25 @@ const WINDOW_CLOSES: Duration = Duration::from_millis(300);
 /// Brings the window to the front, with a new one-time code. No page may raise its own window, so an open one
 /// closes and a new one takes its place: there is never a second one. What was typed stays, the page keeps it.
 /// `center`: in the middle of the screen, wherever it was last.
+///
+/// Who uses an ordinary browser gets a new tab there instead.
 pub fn open(app: &App, center: bool) -> bool {
+    if let Some(url) = app.browser.url_of(&app.room) {
+        let app = app.clone();
+        tokio::spawn(async move {
+            if !app.browser.is_there().await {
+                // The settings, where the reason stands, have to stay within reach.
+                open_own(&app, center);
+            } else if !crate::open_browser(&url) {
+                tracing::warn!("No browser found on this computer");
+            }
+        });
+        return true;
+    }
+    open_own(app, center)
+}
+
+fn open_own(app: &App, center: bool) -> bool {
     // A second request while a window is on its way would take the code away from the first one, which then
     // shows "no access". The one on its way is the answer to both.
     {
@@ -259,7 +297,7 @@ async fn serve(app: App, mut socket: WebSocket) -> anyhow::Result<()> {
         *COMING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let token = json!({"type": "token", "token": &*app.ui_token}).to_string();
         socket.send(Message::Text(token.into())).await?;
-    } else if hello["token"].as_str() != Some(&app.ui_token) {
+    } else if hello["token"].as_str() != Some(&app.ui_token) && hello["window"].as_str() != Some(&*app.control) {
         let error = json!({"type": "denied"}).to_string();
         socket.send(Message::Text(error.into())).await?;
         return Ok(());

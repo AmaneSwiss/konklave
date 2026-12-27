@@ -4,6 +4,7 @@
 
 use crate::appearance::system_mode;
 use crate::autostart::Autostart;
+use crate::browser::Browser;
 use crate::endpoints::Endpoints;
 use crate::imports::{self, Order, Source};
 use crate::indexing::Indexing;
@@ -15,7 +16,7 @@ use crate::trees::{Refusal, Trees};
 use anyhow::Result;
 use konklave_adapters::{
     ACCOUNTS, Chat, ChatRef, Commands, HARNESSES, History, Images, Launch, Places, accepts_provider, catalog,
-    chats, continues, dialog, forgets, launch, remove_chats, sign_in, signed_in, steerable,
+    chats, continues, dialog, forgets, launch, real_path, remove_chats, sign_in, signed_in, steerable,
     templates::{self, Template},
 };
 use konklave_core::text::{set_ui_language, ui_language};
@@ -333,6 +334,19 @@ pub enum UiCommand {
         #[serde(default)]
         public: String,
     },
+    /// Lets browsers in, also from other computers, or no longer. Applies to all rooms.
+    SetBrowser {
+        on: bool,
+        address: String,
+        port: u16,
+        #[serde(default)]
+        names: String,
+    },
+    /// What a browser has to know to come in. Both empty: nothing.
+    SetBrowserLogin {
+        user: String,
+        password: String,
+    },
     /// Makes a code with which one phone can be paired. It arrives as a `pairing` event.
     InviteDevice,
     RemoveDevice {
@@ -423,6 +437,8 @@ pub enum HubMessage {
     /// Something has changed in other rooms, or why it did not work.
     Rooms {
         error: Option<String>,
+        /// Name of a room that was opened without a window.
+        opened: Option<String>,
     },
     /// Another window may have left orders for this room.
     Orders,
@@ -432,6 +448,8 @@ pub enum HubMessage {
     },
     /// How sharing with phones is set and going.
     Sharing(Value),
+    /// The same for browsers.
+    Browser(Value),
     /// The operating system has turned light or dark.
     Appearance,
     /// Language servers below Konklave have started or finished reading the workspace.
@@ -524,6 +542,8 @@ pub struct Hub {
     indexing: Indexing,
     remote: Remote,
     sharing: Value,
+    browser: Browser,
+    browser_view: Value,
     runtime_dir: PathBuf,
     mcp_url: String,
     tokens: Tokens,
@@ -575,6 +595,7 @@ pub struct Setup {
     pub images: Images,
     pub trees: Trees,
     pub remote: Remote,
+    pub browser: Browser,
     /// Agents for a new room.
     pub defaults: Vec<AgentSpec>,
 }
@@ -672,6 +693,8 @@ impl Hub {
             indexing: Indexing::default(),
             remote: setup.remote,
             sharing: Value::Null,
+            browser: setup.browser,
+            browser_view: Value::Null,
             runtime_dir: setup.runtime_dir,
             mcp_url: setup.mcp_url,
             tokens: setup.tokens,
@@ -785,6 +808,10 @@ impl Hub {
                 self.sharing = sharing;
                 self.publish(json!({"type": "state", "state": self.state()}));
             }
+            HubMessage::Browser(view) => {
+                self.browser_view = view;
+                self.publish(json!({"type": "state", "state": self.state()}));
+            }
             HubMessage::Appearance => self.publish(json!({"type": "state", "state": self.state()})),
             HubMessage::Subscribe { entries, answer } => {
                 let _ = answer.send((self.snapshot(entries), self.ui.subscribe()));
@@ -836,7 +863,10 @@ impl Hub {
                 self.publish_rooms(None);
                 self.publish_chats();
             }
-            HubMessage::Rooms { error } => {
+            HubMessage::Rooms { error, opened } => {
+                if let Some(room) = opened.filter(|_| error.is_none()) {
+                    self.publish(json!({"type": "opened", "id": room}));
+                }
                 self.publish_rooms(error);
                 self.publish_chats();
             }
@@ -1056,7 +1086,7 @@ impl Hub {
                 let (tx, rooms) = (self.messages.clone(), self.rooms.clone());
                 tokio::spawn(async move {
                     let error = rooms.remove(Path::new(&path)).await.err().map(|e| format!("{e:#}"));
-                    let _ = tx.send(HubMessage::Rooms { error });
+                    let _ = tx.send(HubMessage::Rooms { error, opened: None });
                 });
                 Ok(())
             }
@@ -1207,6 +1237,12 @@ impl Hub {
             }
             UiCommand::SetSharing { on, address, port, public } => {
                 self.remote.set(on, &address, port, &public).map_err(|e| format!("{e:#}"))
+            }
+            UiCommand::SetBrowser { on, address, port, names } => {
+                self.browser.set(on, &address, port, &names).map_err(|e| format!("{e:#}"))
+            }
+            UiCommand::SetBrowserLogin { user, password } => {
+                self.browser.set_login(&user, &password).map_err(|e| format!("{e:#}"))
             }
             UiCommand::InviteDevice => {
                 let invitation = self.remote.invite().map_err(|e| format!("{e:#}"))?;
@@ -1489,7 +1525,9 @@ impl Hub {
         let (tx, rooms) = (self.messages.clone(), self.rooms.clone());
         tokio::spawn(async move {
             let error = rooms.open(&room, &agents, window).await.err().map(|e| format!("{e:#}"));
-            let _ = tx.send(HubMessage::Rooms { error });
+            // A browser goes there by itself, because a window would open on this computer.
+            let opened = real_path(&room).ok().filter(|_| !window).map(|room| crate::room_folder(&room));
+            let _ = tx.send(HubMessage::Rooms { error, opened });
         });
     }
 
@@ -2057,6 +2095,7 @@ impl Hub {
             "update": self.update,
             "indexing": self.indexing,
             "sharing": self.sharing,
+            "browser": self.browser_view,
             "language": ui_language(),
             "system_language": system_language(),
             "system_mode": system_mode(),
@@ -2143,6 +2182,7 @@ mod tests {
         let setup = Setup {
             store,
             remote: Remote::new(data.to_owned(), data.join("controls")),
+            browser: Browser::new(data.to_owned(), Remote::new(data.to_owned(), data.join("controls"))),
             data_dir: data.to_owned(),
             autostart: Autostart::new("test", &cwd, None).unwrap(),
             tray: watch::channel(crate::tray::State::default()).0,

@@ -384,6 +384,7 @@ legend { float: left; width: 165px; line-height: 32px; color: var(--muted); padd
 .reach h3 { font-size: 14px; font-weight: 600; }
 .sharing .pair { align-items: start; }
 .sharing .pair input { display: block; }
+.login { width: min(320px, 90vw); text-align: left; }
 .pairing { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
 .pairing > div { flex: 1 1 180px; display: grid; gap: 10px; justify-items: start; }
 .qr { width: 232px; max-width: 100%; border-radius: 6px; }

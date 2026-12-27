@@ -18,7 +18,7 @@ for (const [name, texts] of Object.entries(languages)) {
 }
 assert.ok(!Object.values(languages.de).some((text) => text.includes("ß")), "Swiss spelling");
 
-const code = readFileSync(new URL("app.js", ui), "utf8");
+const code = ["app.js", "login.js"].map((file) => readFileSync(new URL(file, ui), "utf8")).join("\n");
 const literals = new Set([...code.matchAll(/["'`]([a-z_]+(?:\.[\w]+)*)["'`]/g)].map((m) => m[1]));
 // Composed keys like `status.${agent.status}`: the fixed beginning is enough.
 const prefixes = [...code.matchAll(/`([a-z_]+\.)\$\{/g)].map((m) => m[1]);

@@ -7,6 +7,21 @@ import { LANGUAGE_NAMES, counted, formatAmount, formatDay, formatTime, known, la
 
 const store = { connected: false, denied: false, state: null, records: new Map(), later: new Map(), earlier: {}, reading: new Set(), live: {}, replies: new Map(),
   catalogs: {}, missing: {}, chats: {}, rooms: null, dialog: null, imported: null, pairing: null, accounts: {}, templates: [], serverTemplates: [], zoom: null, diff: null };
+/** In an ordinary browser, one address serves all rooms and each has a path of its own. The window has a server to itself. */
+const BASE = /^\/r\/[^/]+\//.exec(location.pathname)?.[0] ?? "/", IN_BROWSER = BASE !== "/";
+
+/** Without encryption, browsers offer the clipboard only to pages of their own computer. */
+async function copyText(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const field = document.createElement("textarea");
+  field.value = text;
+  // Inside of an open dialog, nothing outside of it can be selected.
+  (document.querySelector("dialog[open]") ?? document.body).append(field);
+  field.select();
+  document.execCommand("copy");
+  field.remove();
+}
+
 let socket, nextRequest = 1, scheduled = false, redraw = () => {};
 
 function changed() {
@@ -36,8 +51,8 @@ function connect() {
   const hello = sessionStorage.token ? { token: sessionStorage.token } : { code: hash.get("code") };
   if (hash.get("center")) setTimeout(center, 500);
   // The access token should not stay in the address bar and the browser history.
-  if (location.hash) history.replaceState(null, "", "/");
-  socket = new WebSocket(`ws://${location.host}/ws`);
+  if (location.hash) history.replaceState(null, "", BASE);
+  socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${BASE}ws`);
   socket.onopen = () => socket.send(JSON.stringify(hello));
   socket.onmessage = (event) => { if (receive(JSON.parse(event.data)) !== false) changed(); };
   socket.onclose = () => {
@@ -45,8 +60,15 @@ function connect() {
     store.replies.forEach((done) => done(t("hub.lost")));
     store.replies.clear();
     changed();
-    if (!store.denied) setTimeout(connect, 1000);
+    if (!store.denied) setTimeout(reconnect, 1000);
   };
+}
+
+/** A browser whose session has ended goes to the login. No answer at all only means that Konklave is starting anew. */
+async function reconnect() {
+  const answer = IN_BROWSER && await fetch(`${BASE}session`).catch(() => null);
+  if (answer && answer.status === 401) return location.replace(`/login?next=${encodeURIComponent(BASE)}`);
+  connect();
 }
 
 // A start without a folder opens the room that was used last: the one whose window was opened or got the focus last.
@@ -86,7 +108,7 @@ function receive(message) {
       else { delete store.missing[message.source]; store.catalogs[message.source] = message.models; }
       break;
     case "chats": store.chats[message.harness] = message; break;
-    case "rooms": store.rooms = message; break;
+    case "rooms": store.rooms = message; if (message.error) store.leaving = false; break;
     case "dialog": store.dialog = message; break;
     case "imported": store.imported = message; break;
     case "pairing": store.pairing = message; break;
@@ -96,6 +118,8 @@ function receive(message) {
     case "center": center(); break;
     // A new window takes the place of this one. A tab of an ordinary browser may not close itself and stays.
     case "close": window.close(); break;
+    // Only for whoever asked for it: others may be looking at this room as well.
+    case "opened": if (store.leaving) location.href = `/r/${encodeURIComponent(message.id)}/`; break;
     case "diff": store.diff = message; break;
     case "record": addRecord(message.record); break;
     case "earlier": addEarlier(message); break;
@@ -187,6 +211,14 @@ function send(command) {
   });
 }
 
+/** Opens a room. An ordinary browser goes there itself, otherwise the room would open a window on its own computer. */
+async function goTo(command) {
+  store.leaving = IN_BROWSER;
+  const failed = await send({ ...command, hidden: IN_BROWSER });
+  if (failed) store.leaving = false;
+  return failed;
+}
+
 // ---- Images ------------------------------------------------------------------------------------
 
 const access = () => ({ authorization: `Bearer ${sessionStorage.token}` });
@@ -195,7 +227,7 @@ const pictures = new Map();
 /** Loads an image once. An <img> alone could not send the access token along. */
 function picture(id) {
   if (!pictures.has(id)) {
-    pictures.set(id, fetch(`/image/${id}`, { headers: access() }).then((r) => {
+    pictures.set(id, fetch(`${BASE}image/${id}`, { headers: access() }).then((r) => {
       if (!r.ok) throw new Error(t("image.missing"));
       return r.blob();
     }).then((blob) => URL.createObjectURL(blob)));
@@ -217,7 +249,7 @@ async function upload(file) {
     body = await canvas.convertToBlob({ type: "image/png" });
     if (body.size > 4e6) body = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 });
   }
-  const answer = await fetch("/image", { method: "POST", headers: access(), body });
+  const answer = await fetch(`${BASE}image`, { method: "POST", headers: access(), body });
   if (!answer.ok) throw new Error(await answer.text());
   return (await answer.json()).id;
 }
@@ -254,7 +286,7 @@ const markdown = (text) => DOMPurify.sanitize(marked.parse(text), { FORBID_TAGS:
 document.addEventListener("click", async (event) => {
   const button = event.target.closest?.("[data-copy]");
   if (!button) return;
-  await navigator.clipboard.writeText(button.parentElement.querySelector("code").textContent);
+  await copyText(button.parentElement.querySelector("code").textContent);
   button.textContent = t("copied");
   setTimeout(() => { button.textContent = t("copy"); }, 1500);
 });
@@ -1537,7 +1569,7 @@ function Rooms({ source, onAdd, onClose }) {
     const title = prompt(t("rooms.rename_prompt"), row.title);
     if (title !== null && title.trim() !== row.title) run({ type: "rename_chat", source: row.source, title });
   };
-  const openRoom = (path) => run({ type: "open_room", path }).then((done) => done && setNote(t("rooms.opening", { room: baseName(path) })));
+  const openRoom = (path) => goTo({ type: "open_room", path }).then((failed) => { setNote(null); setError(failed); return !failed; }).then((done) => done && setNote(t("rooms.opening", { room: baseName(path) })));
   /** The models stay and start again. The list and the open dialog follow once Konklave has emptied it. */
   const clear = (row) => confirm(t("rooms.clear_confirm", { title: row.title, name: row.source.agent, program: PROGRAMS[row.harness] ?? row.harness }))
     && run({ type: "clear_column", room: row.source.room, agent: row.source.agent });
@@ -1561,7 +1593,7 @@ function Rooms({ source, onAdd, onClose }) {
         ${idle.length > 0 && html`<button class="danger" onClick=${() => removeAll(idle)}>${t("chats.remove_all", { count: idle.length })}</button>`}
         ${room?.columns.some((c) => c.entries > 0) && html`<button class="danger" onClick=${() => clearRoom(group)}>${t("rooms.clear_room")}</button>`}
         ${room && !room.current && html`<button class="danger" onClick=${() => removeRoom(group)}>${t("rooms.remove")}</button>`}</div>
-      ${room?.current && html`<p class="shared"><b>${t("rooms.shared")}</b> ${t("rooms.shared_hint")}<code>${store.shared}</code><button onClick=${() => navigator.clipboard.writeText(store.shared)}>${t("rooms.copy")}</button></p>`}
+      ${room?.current && html`<p class="shared"><b>${t("rooms.shared")}</b> ${t("rooms.shared_hint")}<code>${store.shared}</code><button onClick=${() => copyText(store.shared)}>${t("rooms.copy")}</button></p>`}
       <ul>${rows.map(Row)}</ul></details>`;
   };
   const places = outside.map(Group).filter(Boolean), errors = [error, roomsError, ...programs.map(([harness, found]) => found.error && `${PROGRAMS[harness] ?? harness}: ${found.error}`)].filter(Boolean);
@@ -1636,7 +1668,7 @@ function NewRoom({ path: start, folders, onBack, onDone }) {
   const [agents, setAgents] = useState(programs.filter((it) => ["claude", "codex"].includes(it.id) && !it.missing).map((it) => it.harness));
   const submit = async (e) => {
     e.preventDefault();
-    const failed = await send({ type: "open_room", path, create, agents });
+    const failed = await goTo({ type: "open_room", path, create, agents });
     if (failed) setError(failed); else onDone(path);
   };
   return html`<header><button class="back" onClick=${onBack}>${t("rooms.back")}</button><div><h3>${t("rooms.create")}</h3></div></header>
@@ -1729,10 +1761,52 @@ function Sharing({ onError }) {
     ${sharing.on && sharing.error && html`<p class="error" role="alert">${sharing.error}</p>`}
     ${sharing.on && !sharing.error && html`
       ${code ? html`<div class="pairing"><${QrCode} lines=${code.code} label=${t("sharing.code")} /><div><p>${t("sharing.scan", { time: formatTime(code.until) })}</p>
-          <button onClick=${async () => { await navigator.clipboard.writeText(code.link); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>${t(copied ? "copied" : "sharing.copy_link")}</button></div></div>`
+          <button onClick=${async () => { await copyText(code.link); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>${t(copied ? "copied" : "sharing.copy_link")}</button></div></div>`
         : html`<div class="actions"><button onClick=${async () => onError(await send({ type: "invite_device" }))}>${t("sharing.pair")}</button></div>`}`}
     ${sharing.devices.length > 0 && html`<ul class="servers">${sharing.devices.map((d) => html`<li key=${d.id}><div><b>${d.name}</b><p>${t("sharing.seen", { time: `${formatDay(d.seen_at)}, ${formatTime(d.seen_at)}` })}</p></div>
       <button class="danger" onClick=${async () => confirm(t("sharing.remove_confirm", { name: d.name })) && onError(await send({ type: "remove_device", id: d.id }))}>${t("remove")}</button></li>`)}</ul>`}</section>`;
+}
+
+/** The way in for ordinary browsers, also on other computers. Applies to all rooms. */
+function BrowserAccess({ onError }) {
+  const { browser } = store.state;
+  const [form, setForm] = useState(null), [login, setLogin] = useState(null), [saved, setSaved] = useState(false);
+  if (!browser) return null;
+  const { on, address, port, names } = { ...browser, ...form };
+  const { user, password } = { user: browser.user ?? "", password: "", ...login };
+  const save = async (change) => {
+    const next = { on, address, port: Number(port), names, ...change };
+    // Whoever sits at another computer may cut themselves off.
+    const moves = next.on !== browser.on || next.address !== browser.address || next.port !== browser.port;
+    if (IN_BROWSER && moves && !confirm(t("browser.move_confirm"))) return setForm(null);
+    const failed = await send({ type: "set_browser", ...next });
+    onError(failed);
+    setForm(failed ? { ...next, on: browser.on } : null);
+    if (!failed && IN_BROWSER && next.on && next.port !== browser.port) setTimeout(() => { location.port = next.port; }, 1500);
+  };
+  const saveLogin = async (e) => {
+    e.preventDefault();
+    const failed = await send({ type: "set_browser_login", user, password });
+    onError(failed);
+    if (!failed) { setLogin(null); setSaved(true); setTimeout(() => setSaved(false), 2500); }
+  };
+  const field = (key) => ({ value: { port, names }[key], onInput: (e) => setForm({ ...form, [key]: e.target.value }), onChange: (e) => e.target.reportValidity() && save({}) });
+  const places = [...new Set(["0.0.0.0", "127.0.0.1", ...browser.addresses, address])];
+  const named = (it) => it === "0.0.0.0" ? t("browser.all") : it === "127.0.0.1" ? t("browser.here") : it;
+  return html`<section class="reach sharing"><h3>${t("browser")}</h3><p class="note">${t("browser.intro")}</p>
+    <label class="check"><input type="checkbox" checked=${browser.on} onChange=${(e) => { const { target } = e; save({ on: target.checked }).then(() => { target.checked = store.state.browser.on; }); }} /><span>${t("browser.on")}<small>${t("browser.on_hint")}</small></span></label>
+    <div class="pair"><label>${t("browser.address")} <select value=${address} onChange=${(e) => save({ address: e.target.value })}>${places.map((it) => html`<option value=${it}>${named(it)}</option>`)}</select></label>
+      <label>${t("browser.port")} <input type="number" required min="1024" max="65535" ...${field("port")} /></label></div>
+    <label>${t("browser.names")} <input ...${field("names")} placeholder="konklave.example.org" /><small>${t("browser.names_hint")}</small></label>
+    <form class="stack" onSubmit=${saveLogin}><div class="pair">
+      <label>${t("browser.user")} <input value=${user} autocomplete="username" autocapitalize="none" onInput=${(e) => setLogin({ user: e.target.value, password })} /></label>
+      <label>${t("browser.password")} <input type="password" value=${password} autocomplete="new-password" placeholder=${browser.user && user ? t("browser.password_kept") : ""} onInput=${(e) => setLogin({ user, password: e.target.value })} /></label></div>
+      <small>${t("browser.login_hint")}</small>
+      <div class="actions"><button disabled=${!login}>${t(saved ? "browser.login_saved" : "browser.login_save")}</button>
+        ${IN_BROWSER && browser.user && html`<button type="button" onClick=${async () => { await fetch("/logout", { method: "POST" }); location.replace("/login"); }}>${t("browser.sign_out")}</button>`}</div></form>
+    ${browser.open && html`<p class="error" role="alert">${t("browser.open")}</p>`}
+    ${browser.on && (browser.error ? html`<p class="error" role="alert">${browser.error}</p>`
+      : html`<p class="note">${t("browser.reach")} ${browser.urls.map((url) => html`<a href=${url} target="_blank" rel="noreferrer">${url}</a> `)}</p>`)}</section>`;
 }
 
 function Settings({ onClose }) {
@@ -1778,6 +1852,7 @@ function Settings({ onClose }) {
           <small>${t("settings.posting_hint")}</small></label>
         <label class="check"><input type="checkbox" checked=${settings.quota_resume} onChange=${(e) => save({ quota_resume: e.target.checked })} />
           <span>${t("settings.quota_resume")}<small>${t("settings.quota_resume_hint")}</small></span></label></section>
+      <${BrowserAccess} onError=${setError} />
       <${Sharing} onError=${setError} />
       <section class="reach"><h3>${t("settings.operation")}</h3>
         <label class="check"><input type="checkbox" checked=${store.state.autostart} onChange=${async ({ target }) => { const failed = await send({ type: "set_autostart", on: target.checked }); if (failed) target.checked = !target.checked; setError(failed); }} />

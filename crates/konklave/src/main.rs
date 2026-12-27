@@ -3,6 +3,7 @@
 mod appearance;
 mod autostart;
 mod background;
+mod browser;
 mod endpoints;
 mod hub;
 mod icon;
@@ -24,6 +25,7 @@ mod web;
 use anyhow::{Context, Result, bail};
 use autostart::Autostart;
 use background::Control;
+use browser::Browser;
 use clap::Parser;
 use hub::{HubMessage, Setup};
 use konklave_adapters::{Images, find, private_dir, real_path};
@@ -32,7 +34,7 @@ use konklave_core::{AgentSpec, Choice, EVERYONE, human};
 use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::io::Write;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -61,6 +63,24 @@ struct Args {
     /// Fixed port instead of a free one
     #[arg(long, default_value_t = 0)]
     port: u16,
+    /// Use Konklave in the default browser, also from other computers, for example on a server. One port serves all
+    /// rooms. Stays that way until --no-web or the switch in the settings. Without a login, everybody who reaches the port
+    /// can use Konklave and so run commands here. Set the login in the settings
+    #[arg(long, conflicts_with = "no_web")]
+    web: bool,
+    /// Address for --web: 0.0.0.0 for all of this computer, 127.0.0.1 for this computer alone [default: as set before, at
+    /// first 0.0.0.0]
+    #[arg(long, value_name = "ADDRESS", requires = "web")]
+    listen: Option<IpAddr>,
+    /// Port for --web [default: as set before, at first 7480]
+    #[arg(long, value_name = "PORT", requires = "web")]
+    web_port: Option<u16>,
+    /// Use Konklave in its own window again, on this computer alone
+    #[arg(long)]
+    no_web: bool,
+    /// Remove user name and password of the web access, for example after forgetting them
+    #[arg(long)]
+    no_login: bool,
     /// Folder for the database [default: ~/.local/share/konklave, on Windows %LOCALAPPDATA%\konklave]
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -135,6 +155,14 @@ async fn run(args: Args) -> Result<()> {
     let unnamed = args.project.is_none().then(|| project.clone());
     let room = room_folder(&project);
     let control_file = runtime_base(&data_dir).join("konklave-control").join(format!("{room}.json"));
+    let controls = control_file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let remote = remote::Remote::new(data_dir.clone(), controls);
+    let browser = Browser::new(data_dir.clone(), remote.clone());
+    // A process that this one or a restart has started gets the same arguments. The human may have changed the settings
+    // since then.
+    if !args.detached && !control_file.with_extension("restart.json").exists() {
+        set_browser(&args, &browser)?;
+    }
     let Some(lock) = lock_room(&data_dir, &project)? else {
         return reach_running(&args, &control_file, &data_dir, &project).await;
     };
@@ -166,6 +194,7 @@ async fn run(args: Args) -> Result<()> {
         for _ in 0..80 {
             if control_file.is_file() {
                 say(&human!("start.background"));
+                say_browser(&browser);
                 return Ok(());
             }
             if process.try_wait()?.is_some() {
@@ -219,10 +248,9 @@ async fn run(args: Args) -> Result<()> {
 
     let tokens = Arc::new(RwLock::new(HashMap::new()));
     let images = Images::open(room_dir.join("images"), room_dir.join("shared"))?;
-    let controls = control_file.parent().map(Path::to_path_buf).unwrap_or_default();
-    let remote = remote::Remote::new(data_dir.clone(), controls);
     let hub = hub::start(Setup {
         remote: remote.clone(),
+        browser: browser.clone(),
         store,
         images: images.clone(),
         trees,
@@ -246,6 +274,7 @@ async fn run(args: Args) -> Result<()> {
         Control { port, secret: hub::random_token()?, project: project.clone(), data_dir: data_dir.clone() };
     control.write(&control_file)?;
     tokio::spawn(remote::run(remote, hub.clone()));
+    tokio::spawn(browser::run(browser.clone(), hub.clone()));
     let display = hub.clone();
     tokio::spawn(appearance::follow(move || drop(display.send(HubMessage::Appearance))));
     let quit = Arc::new(Notify::new());
@@ -261,13 +290,18 @@ async fn run(args: Args) -> Result<()> {
         quit: quit.clone(),
         restart: Arc::new(AtomicU8::new(0)),
         windows: Arc::new(AtomicUsize::new(0)),
+        browser: browser.clone(),
+        room: room.as_str().into(),
     };
     let restart = app.restart.clone();
     let url = format!("http://127.0.0.1:{port}/#token={ui_token}");
     say(&human!("start.running", url = url));
     say(&human!("start.stop_hint"));
+    say_browser(&browser);
     tracing::info!("Started for {}", app.project.display());
-    if !args.no_open {
+    if !args.no_open && browser.load().on {
+        web::open(&app, false);
+    } else if !args.no_open {
         // The command line of the browser is visible to other users, so it only gets a one-time code.
         open_window(&format!("http://127.0.0.1:{port}/#code={code}"));
     }
@@ -361,6 +395,32 @@ async fn run(args: Args) -> Result<()> {
     Control { port, secret: ui_token, project: PathBuf::new(), data_dir: PathBuf::new() }.write(&restart_file)?;
     let log = room_dir.join("background.log");
     background::relaunch(&program.unwrap_or(own), args.detached.then_some(log.as_path()), unnamed.as_deref())
+}
+
+/// Notes what the arguments say about the web access.
+fn set_browser(args: &Args, browser: &Browser) -> Result<()> {
+    let set = browser.load();
+    if args.web {
+        let address = args.listen.map_or(set.address, |address| address.to_string());
+        browser.set(true, &address, args.web_port.unwrap_or(set.port), &set.names)?;
+    } else if args.no_web {
+        browser.set(false, &set.address, set.port, &set.names)?;
+    }
+    if args.no_login {
+        browser.set_login("", "")?;
+    }
+    Ok(())
+}
+
+/// Where browsers find Konklave, and what that means without a login.
+fn say_browser(browser: &Browser) {
+    let access = browser.load();
+    if access.on {
+        say(&human!("start.browser", urls = access.urls().join("  ")));
+    }
+    if access.is_open() {
+        say(&human!("start.browser_open"));
+    }
 }
 
 /// Shows a folder in the file manager of the system.
@@ -477,28 +537,34 @@ fn lock_room(data_dir: &Path, project: &Path) -> Result<Option<File>> {
     }
 }
 
+fn start(program: &Path, args: &[&str]) -> bool {
+    let quiet = || Stdio::null();
+    Command::new(program).args(args).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn().is_ok()
+}
+
+/// Opens a page in the default browser. A server without a screen has none.
+pub fn open_browser(url: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return start(Path::new("open"), &[url]);
+    }
+    if cfg!(windows) {
+        return start(Path::new("rundll32"), &["url.dll,FileProtocolHandler", url]);
+    }
+    let screen = ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|name| std::env::var_os(name).is_some());
+    screen && start(Path::new("xdg-open"), &[url])
+}
+
 /// Opens the interface as a window of its own, otherwise in the default browser.
 pub fn open_window(url: &str) {
     let app = format!("--app={url}");
-    let start = |(program, args): (PathBuf, &[&str])| {
-        let quiet = || Stdio::null();
-        Command::new(program).args(args).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn().is_ok()
-    };
-    let (fallback, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
-        ("open", &[url])
-    } else if cfg!(windows) {
-        ("rundll32", &["url.dll,FileProtocolHandler", url])
-    } else {
-        ("xdg-open", &[url])
-    };
     let open = |browser: PathBuf| {
         #[cfg(target_os = "linux")]
         if let Err(e) = icon::register(&browser) {
             tracing::info!("The window keeps the icon of the browser: {e}");
         }
-        start((browser, &[&app]))
+        start(&browser, &[&app])
     };
-    if !browsers().into_iter().any(open) && !start((fallback.into(), args)) {
+    if !browsers().into_iter().any(open) && !open_browser(url) {
         say(&human!("start.no_browser"));
     }
 }

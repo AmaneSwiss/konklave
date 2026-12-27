@@ -113,6 +113,10 @@ konklave /tmp --agent a=sim --agent b=sim
 | `--no-update` | Do not look for a newer version at this start |
 | `--no-daemon` | Stay in the terminal and show address and messages there. Ctrl+C stops it |
 | `--agent NAME=PROGRAM[:MODEL][@EFFORT]` | Other models for a new project, can be repeated, for example `--agent reviewer=codex:gpt-6-luna@low` |
+| `--web` | Use the default browser instead of a window, also from other computers, see [below](#in-the-browser-or-on-a-server) |
+| `--listen ADDRESS`, `--web-port PORT` | With `--web`: `0.0.0.0` (all addresses, the default) or `127.0.0.1` (this computer only), and the port, 7480 by default |
+| `--no-web` | Back to the window, on this computer alone |
+| `--no-login` | Remove user name and password of the browser access, for example after forgetting them |
 | `--port`, `--data-dir` | Fixed port, different folder for settings and dialogs |
 
 `konklave --help` explains all of them.
@@ -206,6 +210,7 @@ start.
 | Start when you sign in to the computer | Starts this project in the background, without a window | off |
 | Update at startup | Looks for a newer version on GitHub, verifies it and starts with it | on |
 | Continue by itself after a used-up quota | Only where the program tells when the quota is available again, and never past a stop of yours | on |
+| In the browser | Default browser instead of the window: address, port, user name and password, see [below](#in-the-browser-or-on-a-server) | off |
 | App on your phone | Lets paired phones in, see [below](#on-your-phone) | off |
 
 *Restart*, *Quit Konklave* and *Check for updates* are in the same place, along with the version and the folder that
@@ -309,6 +314,25 @@ afterwards. What is still waiting is shown above the field of the recipient.
 
 For keys of MCP servers, give only the name of the environment variable. With “Run tools without asking”, models can change
 files through such a server even without the right to write.
+
+## In the browser, or on a server
+
+Konklave can run in your default browser instead of a window of its own, and on a computer without a screen:
+
+```bash
+konklave --web ~/projects/myproject                        # all addresses, port 7480
+konklave --web --listen 127.0.0.1 --web-port 9000 .        # this computer only, port 9000
+```
+
+Then open `http://<address of the computer>:7480`. One address serves all rooms that are running. The same switch, with address, port,
+user name and password, is under *Settings > In the browser*. It stays on until you switch it off there or with `--no-web`.
+
+**Set a user name and a password.** If both fields are empty, no login is needed, and everybody who reaches the port can use Konklave,
+which means running commands on that computer. Konklave warns you about this. To set the login before anybody else gets in, start with
+`--listen 127.0.0.1`, open the page through an SSH tunnel (`ssh -L 7480:127.0.0.1:7480 server`), and change the address afterwards.
+
+The connection is not encrypted. Outside of your own network, use a VPN or a proxy with HTTPS that passes WebSockets on, and enter its name
+under *Further names*. Konklave refuses names that it does not know, as a protection against foreign websites.
 
 ## On your phone
 

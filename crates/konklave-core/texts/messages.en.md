@@ -687,6 +687,27 @@ Choose an option or write an answer of your own.
 ## decider.helper
 {name} is a helper and cannot decide.
 
+## browser.bad_names
+Names or addresses only, separated by spaces, for example konklave.example.org.
+
+## browser.login_half
+A login needs a user name and a password. Leave both fields empty if none should be needed.
+
+## browser.login_long
+User name and password may have at most {max} characters.
+
+## browser.unknown_name
+Konklave does not know itself by the name “{name}”. Open it through the IP address and enter the name in the settings under “In the browser”.
+
+## browser.no_room
+This room is not running. Start it on the computer that has Konklave.
+
+## start.browser
+In the browser: {urls}
+
+## start.browser_open
+Warning: without a login, everybody who reaches this computer in the network can use Konklave and run commands here. Set a user name and a password in the settings under “In the browser”. With --listen 127.0.0.1, only this computer gets in.
+
 ## remote.bad_address
 That is no IP address. 0.0.0.0 stands for all addresses of this computer.
 

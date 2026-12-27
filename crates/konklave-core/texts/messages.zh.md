@@ -686,6 +686,27 @@ Google，使用你的 Google 账户：Gemini 等
 ## decider.helper
 {name} 是助手，不能担任决策者。
 
+## browser.bad_names
+请仅输入名称或地址，用空格分隔，例如 konklave.example.org。
+
+## browser.login_half
+登录需要同时设置用户名和密码。如不需要登录，请将两项都留空。
+
+## browser.login_long
+用户名和密码最多 {max} 个字符。
+
+## browser.unknown_name
+Konklave 不认识名称“{name}”。请通过 IP 地址打开，并在设置的“在浏览器中”里添加该名称。
+
+## browser.no_room
+该房间当前未运行。请在装有 Konklave 的计算机上启动它。
+
+## start.browser
+在浏览器中：{urls}
+
+## start.browser_open
+警告：未设置登录时，网络中任何能访问这台计算机的人都可以操作 Konklave 并在此运行命令。请在设置的“在浏览器中”里设置用户名和密码。使用 --listen 127.0.0.1 则仅限本机访问。
+
 ## remote.bad_address
 这不是 IP 地址。0.0.0.0 表示本机的所有地址。
 
