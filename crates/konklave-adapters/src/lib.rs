@@ -9,6 +9,7 @@ mod claude;
 mod codex;
 mod history;
 mod images;
+mod opencode;
 mod platform;
 mod process;
 mod sim;

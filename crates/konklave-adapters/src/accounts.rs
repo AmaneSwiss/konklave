@@ -6,7 +6,7 @@
 use crate::antigravity;
 use crate::platform::find;
 use crate::process::without_session;
-use crate::{redact, sim, unknown};
+use crate::{opencode, redact, sim, unknown};
 use anyhow::{Context, Result, bail};
 use konklave_core::human;
 use serde_json::Value;
@@ -49,7 +49,11 @@ pub async fn signed_in(harness: &str) -> Result<bool> {
         "claude" => &["auth", "status"],
         "codex" => &["login", "status"],
         "antigravity" => &["login", "--status"],
-        "opencode" => &["auth", "list"],
+        // An account is one way of several to reach a model there. Without one, opencode still works.
+        "opencode" => {
+            let answer = timeout(CHECK_TIMEOUT, opencode::signed_in()).await;
+            return answer.with_context(|| human!("program.silent"))?;
+        }
         "abacus" => &["auth", "status"],
         "sim" => return Ok(sim::signed_in()),
         other => bail!(unknown(other)),
@@ -67,9 +71,6 @@ pub async fn signed_in(harness: &str) -> Result<bool> {
     } else if harness == "antigravity" {
         // Only the exit code tells. Anything but 0 and 1 is a disruption.
         output.status.code().filter(|code| *code <= 1).map(|code| code == 0)
-    } else if harness == "opencode" {
-        // An account is one way of several to reach a model there. Without one, opencode still works.
-        output.status.success().then(|| !text.contains("No authenticated"))
     } else if harness == "abacus" {
         // The exit code is the same in both cases.
         if text.contains("Method:") { Some(true) } else { signed_out(&text).then_some(false) }
@@ -92,7 +93,7 @@ pub async fn sign_in(
         "claude" => &["auth", "login"],
         "codex" | "antigravity" => &["login"],
         // Both ask in the terminal what to sign in to.
-        "abacus" | "opencode" => return in_window(harness, &["auth", "login"]).await,
+        "abacus" | "opencode" => return in_window(harness, &["auth", "login"], data_dir).await,
         "sim" => return sim::sign_in(link).await,
         other => bail!(unknown(other)),
     };
@@ -122,10 +123,10 @@ pub async fn sign_in(
     bail!(human!("account.failed", reason = if reason.is_empty() { status.to_string() } else { reason }))
 }
 
-/// The Abacus CLI only signs in inside of a terminal. It gets a window of its own, and the human continues there. The
-/// window stays if somebody drops the future.
+/// The Abacus CLI and opencode only sign in inside of a terminal. They get a window of their own, and the human
+/// continues there. The window stays if somebody drops the future.
 #[cfg(windows)]
-async fn in_window(harness: &str, args: &[&str]) -> Result<()> {
+async fn in_window(harness: &str, args: &[&str], _: &Path) -> Result<()> {
     let name = program(harness);
     let file = find(name).with_context(|| human!("template.not_installed", program = name))?;
     let mut command = Command::new("cmd");
@@ -139,8 +140,61 @@ async fn in_window(harness: &str, args: &[&str]) -> Result<()> {
     if signed_in(harness).await? { Ok(()) } else { bail!(human!("account.closed")) }
 }
 
-#[cfg(not(windows))]
-async fn in_window(harness: &str, args: &[&str]) -> Result<()> {
+/// Terminals and what they want to see before a command. The first one starts the terminal that the human has chosen.
+#[cfg(target_os = "linux")]
+const TERMINALS: [(&str, &[&str]); 9] = [
+    ("xdg-terminal-exec", &[]),
+    ("ptyxis", &["--"]),
+    ("gnome-terminal", &["--"]),
+    ("konsole", &["-e"]),
+    ("xfce4-terminal", &["-x"]),
+    ("kitty", &[]),
+    ("alacritty", &["-e"]),
+    ("foot", &[]),
+    ("x-terminal-emulator", &["-e"]),
+];
+
+/// Runs the command in its arguments and creates the file `$0` at the end, also when the window is closed. After an
+/// error, the window waits for the Enter key, so that the message can be read.
+#[cfg(target_os = "linux")]
+const IN_TERMINAL: &str = r#"trap 'exit 1' HUP TERM; trap ': > "$0"' EXIT; "$@" || read -r _"#;
+
+/// Like under Windows. Most terminals hand the window to a process that runs already and end at once, so a file tells
+/// when the command is done.
+#[cfg(target_os = "linux")]
+async fn in_window(harness: &str, args: &[&str], data_dir: &Path) -> Result<()> {
+    let name = program(harness);
+    let file = find(name).with_context(|| human!("template.not_installed", program = name))?;
+    let by_hand = || human!("account.terminal", command = format!("{} {}", file.display(), args.join(" ")));
+    let screen = ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|name| std::env::var_os(name).is_some());
+    let mut terminals = TERMINALS.iter().filter_map(|(name, before)| Some((find(name)?, before)));
+    let Some((terminal, before)) = terminals.next().filter(|_| screen) else { bail!(by_hand()) };
+    crate::private_dir(data_dir)?;
+    let done = data_dir.join(format!("sign-in-{harness}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&done);
+    let mut command = Command::new(terminal);
+    command.args(*before).args(["sh", "-c", IN_TERMINAL]).arg(&done).arg(&file).args(args);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    without_session(&mut command);
+    let mut child = command.spawn().with_context(by_hand)?;
+    let closed = async {
+        while !done.exists() {
+            if child.try_wait()?.is_some_and(|status| !status.success()) {
+                bail!(by_hand());
+            }
+            sleep(Duration::from_millis(300)).await;
+        }
+        Ok(())
+    };
+    let result = timeout(SIGN_IN_TIMEOUT, closed).await;
+    let _ = std::fs::remove_file(&done);
+    result.with_context(|| human!("account.timeout"))??;
+    // The exit code says nothing here.
+    if signed_in(harness).await? { Ok(()) } else { bail!(human!("account.closed")) }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+async fn in_window(harness: &str, args: &[&str], _: &Path) -> Result<()> {
     bail!(human!("account.terminal", command = format!("{} {}", program(harness), args.join(" "))))
 }
 

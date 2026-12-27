@@ -10,20 +10,34 @@ use std::path::{Path, PathBuf};
 pub fn find(program: &str) -> Option<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let places = std::env::split_paths(&path).chain([home.join(".local/bin"), home.join(".abacusai/bin")]);
+    let own = [".local/bin", ".abacusai/bin", ".opencode/bin"].map(|folder| home.join(folder));
+    let places = std::env::split_paths(&path).chain(own);
     // On Windows, npm starts its programs through batch files. The file without extension next to them is for Unix.
     let endings: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
     let files = places.flat_map(|dir| endings.iter().map(move |end| dir.join(format!("{program}{end}"))));
     files
         .into_iter()
-        .find(|file| file.is_file())
+        .find(|file| file.is_file() && !(program == "opencode" && cli_beside(file).is_some()))
         .or_else(|| in_app(program))
         .or_else(|| in_extension(program, &home.join(".vscode/extensions")))
 }
 
+/// The packages of opencode Desktop for Linux install its window as `bin/opencode`, under the name of the CLI. It
+/// ignores every argument and opens. The CLI that belongs to it lies in `share`.
+fn cli_beside(file: &Path) -> Option<PathBuf> {
+    let file = fs::canonicalize(file).ok()?;
+    let cli = file.parent()?.parent()?.join("share/opencode/opencode-cli");
+    cli.is_file().then_some(cli)
+}
+
 /// AbacusAI Desktop for Windows brings the CLI along, without an entry in `PATH`. The one of Antigravity is only in
-/// the `PATH` of terminals opened after its installation.
+/// the `PATH` of terminals opened after its installation. opencode Desktop for Linux has its CLI beside it.
 fn in_app(program: &str) -> Option<PathBuf> {
+    if cfg!(target_os = "linux") && program == "opencode" {
+        return ["/usr/bin/opencode", "/usr/local/bin/opencode"]
+            .iter()
+            .find_map(|file| cli_beside(Path::new(file)));
+    }
     if !cfg!(windows) {
         return None;
     }

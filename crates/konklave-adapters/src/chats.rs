@@ -7,7 +7,7 @@
 
 use crate::history::{self, History};
 use crate::platform::{find, real_path};
-use crate::{abacus, acp, antigravity, claude, codex, sim, unknown};
+use crate::{abacus, acp, antigravity, claude, codex, opencode, sim, unknown};
 use anyhow::{Context, Result, bail};
 use konklave_core::{Millis, human};
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ pub async fn chats(harness: &str, places: &Places) -> Result<Vec<Chat>> {
         match harness {
             "codex" if find("codex").is_some() => codex::chats(&places.cwd).await,
             "antigravity" if find(antigravity::PROGRAM).is_some() => acp::chats(places).await,
-            "opencode" if find("opencode").is_some() => acp::chats_of_opencode(places).await,
+            "opencode" if find("opencode").is_some() => opencode::chats(places).await,
             "codex" | "antigravity" | "opencode" => Ok(Vec::new()),
             "sim" => Ok(sim::chats(&places.cwd)),
             "claude" => in_background(|| Ok(on_disk(&Claude::new()?))).await,
@@ -79,7 +79,7 @@ pub async fn remove_chats(harness: &str, places: &Places, chats: Vec<ChatRef>) -
                 let mut result = Ok(());
                 for chat in &chats {
                     result = result.and(match harness {
-                        "opencode" => acp::delete_opencode(&places.cwd, &chat.id).await,
+                        "opencode" => opencode::delete(&places.cwd, &chat.id).await,
                         _ => antigravity::remove_chat(&chat.id, &places.rooms).await,
                     });
                 }
@@ -103,7 +103,7 @@ pub async fn dialog(chat: &ChatRef, places: &Places) -> Result<History> {
     let work = async {
         match chat.harness.as_str() {
             "codex" => codex::dialog(&places.cwd, &chat.id).await,
-            "opencode" => acp::dialog_of_opencode(&places, &chat.id).await,
+            "opencode" => opencode::dialog(&places, &chat.id).await,
             "sim" => Ok(sim::dialog()),
             "claude" => {
                 in_background(move || {

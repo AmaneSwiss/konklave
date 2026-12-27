@@ -177,10 +177,14 @@ pub fn abacus(lines: impl Iterator<Item = Value>, describe: impl Fn(&Value) -> S
     reader.finish()
 }
 
-/// What `opencode export` prints.
+/// What `opencode export` prints. Version 2 names the kind of a message in `type`, version 1 its sender in `info`.
 pub fn opencode(export: &Value) -> History {
     let mut reader = Reader::default();
     for message in export["messages"].as_array().into_iter().flatten() {
+        if message["type"].is_string() {
+            opencode_v2(&mut reader, message);
+            continue;
+        }
         let at = message["info"]["time"]["created"].as_u64();
         for part in message["parts"].as_array().into_iter().flatten() {
             match str_of(&part["type"]) {
@@ -204,6 +208,33 @@ pub fn opencode(export: &Value) -> History {
         }
     }
     reader.finish()
+}
+
+/// Everything but `user` and `assistant` is what opencode itself notes or adds for the model.
+fn opencode_v2(reader: &mut Reader, message: &Value) {
+    let at = message["time"]["created"].as_u64();
+    if message["type"] == "user" {
+        return reader.human(at, str_of(&message["text"]));
+    }
+    let parts = message["content"].as_array().filter(|_| message["type"] == "assistant");
+    for part in parts.into_iter().flatten() {
+        let begun = part["time"]["created"].as_u64().or(at);
+        match str_of(&part["type"]) {
+            "text" => reader.message(begun, str_of(&part["text"])),
+            "tool" => {
+                let (id, state) = (str_of(&part["id"]), &part["state"]);
+                let input = &state["input"];
+                let detail = input["command"].as_str().map_or_else(|| input.to_string(), str::to_owned);
+                reader.tool(begun, id, str_of(&part["name"]), &detail);
+                match str_of(&state["status"]) {
+                    "completed" => reader.result(id, true, &text_of(&state["content"])),
+                    "error" => reader.result(id, false, str_of(&state["error"]["message"])),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Lines of a `transcript_full.jsonl` of Antigravity.
@@ -327,6 +358,30 @@ mod tests {
                  "state": {"status": "completed", "input": {"command": "ls"}, "output": "a", "time": {"start": 7}}},
                 {"type": "text", "text": "Ok", "time": {"start": 8}}]}]});
         assert_eq!(told(&opencode(&export)), ["5 human Go", "7 bash(ls) Some(true) a", "8 model Ok"]);
+    }
+
+    #[test]
+    fn a_chat_of_opencode_2_reads_the_same() {
+        let export = json!({"messages": [
+            {"type": "user", "text": "Go", "time": {"created": 5}},
+            {"type": "assistant", "time": {"created": 6}, "content": [
+                {"type": "reasoning", "text": "Hm"},
+                {"type": "tool", "id": "c", "name": "shell", "time": {"created": 7},
+                 "state": {"status": "completed", "input": {"command": "ls"}, "content": [{"type": "text", "text": "a"}]}},
+                {"type": "tool", "id": "d", "name": "write", "time": {"created": 8},
+                 "state": {"status": "error", "input": {"path": "b"}, "error": {"message": "declined"}}},
+                {"type": "text", "text": "Ok"}]},
+            {"type": "synthetic", "text": "<background-result>", "time": {"created": 9}},
+            {"type": "idle", "time": {"created": 9}}]});
+        assert_eq!(
+            told(&opencode(&export)),
+            [
+                "5 human Go",
+                "7 shell(ls) Some(true) a",
+                "8 write({\"path\":\"b\"}) Some(false) declined",
+                "6 model Ok"
+            ]
+        );
     }
 
     #[test]

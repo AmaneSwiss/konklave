@@ -11,14 +11,13 @@
 //! opencode asks for nothing unless its configuration says so. It takes configuration from the environment as well, so
 //! its files stay as they are, and its chats are the ones the human sees in opencode too.
 
-use crate::antigravity;
 use crate::chats::{Chat, Places, title_of};
-use crate::history::{self, History};
 use crate::images::Images;
-use crate::platform::{private_dir, program, write_private};
+use crate::platform::{program, write_private};
 use crate::process::JsonProcess;
 use crate::{
-    Launch, MCP_NAME, Out, asks_to_compact, clip, compacted, compacting, epoch_ms, percent, role_text, used,
+    Launch, MCP_NAME, Out, antigravity, asks_to_compact, clip, compacted, compacting, epoch_ms, opencode, percent,
+    role_text, used,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use konklave_core::text::ui_language;
@@ -26,8 +25,6 @@ use konklave_core::{Access, AgentCommand, AgentEvent, Choice, ImageId, ModelInfo
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -78,7 +75,7 @@ pub async fn run(
 ) -> Result<()> {
     let mut process = match agent {
         Agent::Antigravity => antigravity::serve(&launch.cwd, &home(&launch.copies))?,
-        Agent::Opencode => opencode(&launch.cwd, Some(&launch))?,
+        Agent::Opencode => serve_opencode(&launch.cwd, Some(&launch))?,
     };
     let mut early = Vec::new();
     let started = timeout(START_TIMEOUT, start(agent, &mut process, &launch, &mut early)).await;
@@ -123,7 +120,7 @@ pub(crate) fn home(copies: &Path) -> PathBuf {
 
 /// With `launch`, opencode knows its role and asks before it writes, runs a command, fetches a page or leaves the
 /// project. Tools of MCP servers that the human does not trust ask as well.
-fn opencode(cwd: &Path, launch: Option<&Launch>) -> Result<JsonProcess> {
+fn serve_opencode(cwd: &Path, launch: Option<&Launch>) -> Result<JsonProcess> {
     let mut command = Command::new(program(Agent::Opencode.program()));
     command.arg("acp").current_dir(cwd);
     if let Some(launch) = launch {
@@ -144,7 +141,7 @@ fn opencode(cwd: &Path, launch: Option<&Launch>) -> Result<JsonProcess> {
 pub async fn catalog(agent: Agent, cwd: &Path, runtime_dir: &Path) -> Result<Vec<ModelInfo>> {
     let mut process = match agent {
         Agent::Antigravity => antigravity::serve(cwd, &runtime_dir.join("antigravity"))?,
-        Agent::Opencode => opencode(cwd, None)?,
+        Agent::Opencode => serve_opencode(cwd, None)?,
     };
     let early = &mut Vec::new();
     hello(&mut process, early).await?;
@@ -154,108 +151,49 @@ pub async fn catalog(agent: Agent, cwd: &Path, runtime_dir: &Path) -> Result<Vec
     }
     process.shutdown().await;
     if let (Agent::Opencode, Some(id)) = (agent, session["sessionId"].as_str()) {
-        let _ = delete_opencode(cwd, id).await;
+        let _ = opencode::delete(cwd, id).await;
     }
     Ok(models(agent, &session).0)
-}
-
-/// Removes a chat of opencode. Its ACP server has no method for that (1.19), its command line does.
-pub async fn delete_opencode(cwd: &Path, id: &str) -> Result<()> {
-    let mut command = Command::new(program(Agent::Opencode.program()));
-    command.args(["session", "delete", id]).current_dir(cwd).stdin(Stdio::null());
-    let output = command.output().await?;
-    if output.status.success() {
-        return Ok(());
-    }
-    bail!("opencode session delete: {}", String::from_utf8_lossy(&output.stderr).trim())
-}
-
-/// What a command of opencode prints. Through a pipe, opencode loses the end of long answers (1.19), so they go through
-/// a file.
-async fn ask_opencode(places: &Places, args: &[&str]) -> Result<Value> {
-    private_dir(&places.rooms)?;
-    let text = output_of_opencode(&places.cwd, &places.rooms, args).await?;
-    // Without any chat it prints nothing at all.
-    if text.trim_ascii().is_empty() { Ok(Value::Null) } else { Ok(serde_json::from_slice(&text)?) }
-}
-
-async fn output_of_opencode(cwd: &Path, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    static FILES: AtomicU64 = AtomicU64::new(0);
-    let name = format!("opencode-{}-{}.json", std::process::id(), FILES.fetch_add(1, Ordering::Relaxed));
-    let file = write_private(dir, &name, "")?;
-    let work = async {
-        let mut command = Command::new(program(Agent::Opencode.program()));
-        command.args(args).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
-        // Not `output()`, which always replaces the file by a pipe.
-        let child = command.stdout(std::fs::File::create(&file)?).stderr(Stdio::piped()).spawn()?;
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
-            bail!("opencode {}: {}", args[0], String::from_utf8_lossy(&output.stderr).trim());
-        }
-        Ok(std::fs::read(&file)?)
-    };
-    let result = work.await;
-    let _ = std::fs::remove_file(&file);
-    result
 }
 
 /// How full the context of a continued session is. Antigravity tells it by itself, opencode only after the next turn.
 async fn fill_level(agent: Agent, launch: &Launch) -> Option<u8> {
     let session = launch.resume.as_deref().filter(|_| agent == Agent::Opencode)?;
-    let level = fill_level_of_opencode(launch, session).await;
+    let level = opencode::fill_level(launch, session).await;
     level.inspect_err(|e| tracing::debug!("opencode does not tell how full the context is: {e:#}")).ok().flatten()
 }
 
-async fn fill_level_of_opencode(launch: &Launch, session: &str) -> Result<Option<u8>> {
-    if !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        bail!("unexpected session id");
+/// Chats of opencode 2 in all projects, page by page. Before, its server named only the newest hundred.
+pub(crate) async fn chats_of_opencode(cwd: &Path) -> Result<Vec<Chat>> {
+    let mut process = serve_opencode(cwd, None)?;
+    let early = &mut Vec::new();
+    hello(&mut process, early).await?;
+    let mut found = Vec::new();
+    let mut params = json!({});
+    for page in 0..200 {
+        let result = request(&mut process, early, 10 + page, "session/list", params).await?;
+        let sessions = result["sessions"].as_array().map(Vec::as_slice).unwrap_or_default();
+        // Those of sub-agents belong to another chat and go with it.
+        let sessions_of_human = sessions.iter().filter(|s| s["_meta"]["opencode/child-session"].is_null());
+        found.extend(sessions_of_human.map(|session| listed_chat(session, false)));
+        // The last page still names a cursor.
+        if sessions.is_empty() || result["nextCursor"].is_null() {
+            break;
+        }
+        params = json!({"cursor": result["nextCursor"]});
     }
-    // Aborted answers count nothing.
-    let query = format!(
-        "SELECT data FROM message WHERE session_id = '{session}' AND json_extract(data, '$.role') = 'assistant' \
-         AND json_extract(data, '$.tokens.input') + json_extract(data, '$.tokens.cache.read') > 0 \
-         ORDER BY time_created DESC LIMIT 1"
-    );
-    let (cwd, dir) = (&launch.cwd, &launch.runtime_dir);
-    let rows = output_of_opencode(cwd, dir, &["db", &query, "--format", "json"]).await?;
-    let rows: Value = serde_json::from_slice(&rows)?;
-    let last: Value = serde_json::from_str(rows[0]["data"].as_str().context("no answer yet")?)?;
-    let provider = last["providerID"].as_str().unwrap_or_default();
-    let models = output_of_opencode(cwd, dir, &["models", provider, "--verbose"]).await?;
-    Ok(filled(&last, &String::from_utf8_lossy(&models)))
+    process.shutdown().await;
+    Ok(found)
 }
 
-/// `models` is a list of names, each followed by its details as JSON.
-fn filled(last: &Value, models: &str) -> Option<u8> {
-    // The numbers of a summary are those of the conversation before it.
-    if last["summary"] == true {
-        return None;
-    }
-    let name = format!("{}/{}\n", last["providerID"].as_str()?, last["modelID"].as_str()?);
-    let at = models.match_indices(&name).map(|(at, _)| at).find(|at| *at == 0 || models[..*at].ends_with('\n'))?;
-    let details =
-        serde_json::Deserializer::from_str(&models[at + name.len()..]).into_iter::<Value>().next()?.ok()?;
-    let used = last["tokens"]["input"].as_u64()? + last["tokens"]["cache"]["read"].as_u64().unwrap_or(0);
-    percent(Some(used), details["limit"]["context"].as_u64())
-}
-
-/// Chats of all projects. The ACP server would only name the newest hundred, and `session list` only those of the
-/// project in which it runs. Those of sub-agents belong to another chat and go with it.
-pub async fn chats_of_opencode(places: &Places) -> Result<Vec<Chat>> {
-    let query = "SELECT id, title, time_updated AS updated, directory FROM session WHERE parent_id IS NULL";
-    let all = ask_opencode(places, &["db", query, "--format", "json"]).await?;
-    let chat = |session: &Value| Chat {
-        id: string(&session["id"]),
+fn listed_chat(session: &Value, own: bool) -> Chat {
+    Chat {
+        id: string(&session["sessionId"]),
         title: title_of(session["title"].as_str().unwrap_or_default()),
-        updated_at: session["updated"].as_u64().unwrap_or(0),
-        own: false,
-        project: string(&session["directory"]),
-    };
-    Ok(all.as_array().into_iter().flatten().map(chat).collect())
-}
-
-pub async fn dialog_of_opencode(places: &Places, id: &str) -> Result<History> {
-    Ok(history::opencode(&ask_opencode(places, &["export", id]).await?))
+        updated_at: session["updatedAt"].as_str().and_then(epoch_ms).unwrap_or(0),
+        own,
+        project: string(&session["cwd"]),
+    }
 }
 
 /// Chats of Antigravity: those of the human in `~/.gemini`, and those that Konklave began, in the folders of the rooms.
@@ -278,16 +216,10 @@ async fn chats_in(cwd: &Path, folder: &Path, own: bool) -> Result<Vec<Chat>> {
     hello(&mut process, early).await?;
     let result = request(&mut process, early, 2, "session/list", json!({})).await;
     process.shutdown().await;
-    let chat = |session: &Value| Chat {
-        id: string(&session["sessionId"]),
-        title: title_of(session["title"].as_str().unwrap_or_default()),
-        updated_at: session["updatedAt"].as_str().and_then(epoch_ms).unwrap_or(0),
-        own,
-        project: string(&session["cwd"]),
-    };
-    let chats = result?["sessions"].as_array().into_iter().flatten().map(chat).collect::<Vec<_>>();
+    let result = result?;
+    let chats = result["sessions"].as_array().into_iter().flatten().map(|session| listed_chat(session, own));
     // Its index may still name what was removed.
-    Ok(chats.into_iter().filter(|chat| antigravity::holds(folder, &chat.id)).collect())
+    Ok(chats.filter(|chat| antigravity::holds(folder, &chat.id)).collect())
 }
 
 async fn hello(process: &mut JsonProcess, early: &mut Vec<Value>) -> Result<()> {
@@ -975,22 +907,6 @@ mod tests {
     }
 
     #[test]
-    fn a_continued_session_tells_how_full_it_is() {
-        let mut s = state();
-        let usage = update(json!({"sessionUpdate": "usage_update", "used": 50, "size": 200}));
-        assert_eq!(s.line(&usage).0, [AgentEvent::ContextUsed { percent: 25 }], "without a turn as well");
-
-        let models =
-            "x/qwen-large\n{\n  \"limit\": {\"context\": 10}\n}\nx/qwen\n{\n  \"limit\": {\"context\": 1000}\n}\n";
-        let mut last =
-            json!({"providerID": "x", "modelID": "qwen", "tokens": {"input": 100, "cache": {"read": 300}}});
-        assert_eq!(filled(&last, models), Some(40));
-        assert_eq!(filled(&last, "y/other\n{}\n"), None);
-        last["summary"] = json!(true);
-        assert_eq!(filled(&last, models), None);
-    }
-
-    #[test]
     fn a_compaction_lasts_as_long_as_its_turn() {
         let mut s = state();
         for (answer, ok) in [(json!({"stopReason": "end_turn"}), true), (json!({"stopReason": "refusal"}), false)]
@@ -1146,5 +1062,12 @@ mod tests {
         };
         assert_eq!(chosen(&s.line(&call(MCP_NAME))), Some("yes"));
         assert!(s.line(&call("foreign")).1.is_empty());
+    }
+
+    #[test]
+    fn a_continued_session_tells_how_full_it_is() {
+        let mut s = state();
+        let usage = update(json!({"sessionUpdate": "usage_update", "used": 50, "size": 200}));
+        assert_eq!(s.line(&usage).0, [AgentEvent::ContextUsed { percent: 25 }], "without a turn as well");
     }
 }
