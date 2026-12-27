@@ -193,6 +193,7 @@ fn listed_chat(session: &Value, own: bool) -> Chat {
         updated_at: session["updatedAt"].as_str().and_then(epoch_ms).unwrap_or(0),
         own,
         project: string(&session["cwd"]),
+        trace_of: None,
     }
 }
 
@@ -211,15 +212,27 @@ pub async fn chats(places: &Places) -> Result<Vec<Chat>> {
 }
 
 async fn chats_in(cwd: &Path, folder: &Path, own: bool) -> Result<Vec<Chat>> {
+    // Its index may still name what was removed.
+    let mut chats = named_in(cwd, folder, own).await.unwrap_or_else(|e| {
+        tracing::info!("Antigravity does not name its chats: {e:#}");
+        Vec::new()
+    });
+    chats.retain(|chat| antigravity::holds(folder, &chat.id));
+    let folder = folder.to_owned();
+    let mut rest = tokio::task::spawn_blocking(move || antigravity::kept(&folder, own)).await?;
+    rest.retain(|chat| chats.iter().all(|known| known.id != chat.id));
+    chats.extend(rest);
+    Ok(chats)
+}
+
+async fn named_in(cwd: &Path, folder: &Path, own: bool) -> Result<Vec<Chat>> {
     let mut process = if own { antigravity::serve(cwd, folder)? } else { antigravity::serve_human(cwd)? };
     let early = &mut Vec::new();
     hello(&mut process, early).await?;
     let result = request(&mut process, early, 2, "session/list", json!({})).await;
     process.shutdown().await;
     let result = result?;
-    let chats = result["sessions"].as_array().into_iter().flatten().map(|session| listed_chat(session, own));
-    // Its index may still name what was removed.
-    Ok(chats.filter(|chat| antigravity::holds(folder, &chat.id)).collect())
+    Ok(result["sessions"].as_array().into_iter().flatten().map(|session| listed_chat(session, own)).collect())
 }
 
 async fn hello(process: &mut JsonProcess, early: &mut Vec<Value>) -> Result<()> {

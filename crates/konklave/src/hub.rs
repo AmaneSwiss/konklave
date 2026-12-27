@@ -15,8 +15,9 @@ use crate::store::{COLUMN, Column, Store, column_id};
 use crate::trees::{Refusal, Trees};
 use anyhow::Result;
 use konklave_adapters::{
-    ACCOUNTS, Chat, ChatRef, Commands, HARNESSES, History, Images, Launch, Places, accepts_provider, catalog,
-    chats, continues, dialog, forgets, launch, real_path, remove_chats, sign_in, signed_in, steerable,
+    ACCOUNTS, Chat, ChatRef, Commands, HARNESSES, History, Images, Launch, Places, VSCODE, accepts_provider,
+    catalog, chats, continues, dialog, erase, forget, forgets, launch, real_path, remove_chats, sign_in,
+    signed_in, steerable,
     templates::{self, Template},
 };
 use konklave_core::text::{set_ui_language, ui_language};
@@ -43,6 +44,9 @@ pub type Answer = oneshot::Sender<Result<String, String>>;
 
 /// Longer titles would only get in the way.
 const LONGEST_TITLE: usize = 120;
+
+/// How often to see whether VS Code was opened or closed while removed chats are left in it.
+const LOOK_AT_VSCODE: Duration = Duration::from_secs(30);
 
 /// Commands from the interface.
 #[derive(Debug, Deserialize)]
@@ -423,6 +427,11 @@ pub enum HubMessage {
         result: Result<Vec<Chat>, String>,
         error: Option<String>,
     },
+    /// VS Code was asked to delete the first ones, and of the others nothing is left there.
+    Tidied {
+        asked: HashSet<(String, String)>,
+        erased: HashSet<String>,
+    },
     Dialog {
         source: Source,
         result: Result<History, String>,
@@ -576,6 +585,12 @@ pub struct Hub {
     rooms: Rooms,
     /// Chats per program, as they were last found.
     chats: BTreeMap<String, Vec<Chat>>,
+    /// Removed chats that VS Code was already asked to delete, since the list was last looked for.
+    given_up: HashSet<(String, String)>,
+    /// Removed chats of VS Code itself of which nothing is left there.
+    erased: HashSet<String>,
+    /// Is it being tidied right now?
+    tidying: bool,
     next_call: CallId,
     /// Open requests as they were last stored.
     pending: String,
@@ -719,6 +734,9 @@ impl Hub {
             clears: 0,
             rooms,
             chats: BTreeMap::new(),
+            given_up: HashSet::new(),
+            erased: HashSet::new(),
+            tidying: false,
             next_call: 0,
             pending: String::new(),
             ui: broadcast::channel(4096).0,
@@ -745,6 +763,8 @@ impl Hub {
         mut events: mpsc::UnboundedReceiver<(u64, String, AgentEvent)>,
     ) {
         let mut ticks = tokio::time::interval(Duration::from_millis(500));
+        let mut looks = tokio::time::interval(LOOK_AT_VSCODE);
+        looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 message = messages.recv() => match message {
@@ -758,6 +778,7 @@ impl Hub {
                 },
                 Some((launch, name, event)) = events.recv() => self.event(launch, &name, event),
                 _ = ticks.tick() => self.room.tick(now()),
+                _ = looks.tick() => self.tidy_vscode(),
             }
             self.apply();
         }
@@ -839,7 +860,17 @@ impl Hub {
                     Err(e) => error.or(Some(e)),
                 };
                 self.publish_chats_of(&harness, error);
+                // What VS Code alone still names depends on what the programs have.
+                if harness != VSCODE && self.chats.contains_key(VSCODE) {
+                    self.publish_chats_of(VSCODE, None);
+                }
+                self.tidy_vscode();
                 self.publish_rooms(None);
+            }
+            HubMessage::Tidied { asked, erased } => {
+                self.tidying = false;
+                self.given_up.extend(asked);
+                self.erased.extend(erased);
             }
             HubMessage::Dialog { source, result } => {
                 let (history, error) = result.map_or_else(|e| (Vec::new(), Some(e)), |history| (history, None));
@@ -1017,11 +1048,13 @@ impl Hub {
                 self.order(room, Order::Import { agent, source }, !hidden)
             }
             UiCommand::ListChats => {
+                self.given_up.clear();
                 self.publish_rooms(None);
                 let simulated = self.room.specs().iter().any(|s| s.harness == "sim");
                 HARNESSES
                     .iter()
                     .filter(|h| **h != "sim" || simulated)
+                    .chain([&VSCODE])
                     .for_each(|h| self.find_chats(h, Vec::new()));
                 Ok(())
             }
@@ -1042,7 +1075,17 @@ impl Hub {
                     }
                 }
                 let mut programs: BTreeMap<String, Vec<ChatRef>> = BTreeMap::new();
-                chats.into_iter().for_each(|c| programs.entry(c.harness.clone()).or_default().push(c));
+                let (listed, kept): (Vec<_>, Vec<_>) =
+                    chats.into_iter().partition(|chat| self.only_in_vscode(chat));
+                // The program has nothing left to delete, only VS Code.
+                for chat in &listed {
+                    self.store.hide_chat(&chat.harness, &chat.id).map_err(|e| format!("{e:#}"))?;
+                }
+                if !listed.is_empty() {
+                    self.publish_chats_of(VSCODE, None);
+                    self.tidy_vscode();
+                }
+                kept.into_iter().for_each(|c| programs.entry(c.harness.clone()).or_default().push(c));
                 programs.into_iter().for_each(|(harness, chats)| self.find_chats(&harness, chats));
                 Ok(())
             }
@@ -1468,6 +1511,12 @@ impl Hub {
 
     /// Looks for the chats of a program, after removing some.
     fn find_chats(&self, harness: &str, remove: Vec<ChatRef>) {
+        for chat in &remove {
+            // Otherwise it would come back as an entry of VS Code. While the program still has it, it stays in sight.
+            if let Err(e) = self.store.hide_chat(&chat.harness, &chat.id) {
+                tracing::warn!("Removed chat not noted: {e:#}");
+            }
+        }
         let (tx, places, harness) = (self.messages.clone(), self.places(), harness.to_owned());
         tokio::spawn(async move {
             let removed = if remove.is_empty() { Ok(()) } else { remove_chats(&harness, &places, remove).await };
@@ -1500,23 +1549,89 @@ impl Hub {
         self.chats.keys().for_each(|harness| self.publish_chats_of(harness, None));
     }
 
+    /// Is the chat one of VS Code, or an entry there whose program no longer has the chat?
+    fn only_in_vscode(&self, chat: &ChatRef) -> bool {
+        let trace = |c: &Chat| c.id == chat.id && c.trace_of.as_deref() == Some(&chat.harness);
+        chat.harness == VSCODE
+            || self.chats.get(VSCODE).is_some_and(|chats| chats.iter().any(|c| trace(c) && self.is_lost(c)))
+    }
+
+    /// Does the program behind an entry of VS Code no longer have the chat? As long as it has not answered, nobody knows.
+    fn is_lost(&self, chat: &Chat) -> bool {
+        match chat.trace_of.as_deref() {
+            None => false,
+            Some(VSCODE) => true,
+            Some(program) => self.chats.get(program).is_some_and(|known| known.iter().all(|c| c.id != chat.id)),
+        }
+    }
+
+    /// Deletes in VS Code what the human has removed here. Entries of its agent host only once the program itself no longer
+    /// has the chat, because VS Code would remove it there as well. That needs VS Code to run. For its own chats it has to
+    /// be closed. What cannot be done yet is tried again.
+    fn tidy_vscode(&mut self) {
+        if self.tidying {
+            return;
+        }
+        let hidden = self.store.hidden_chats().unwrap_or_default();
+        let lost = self.chats.get(VSCODE).into_iter().flatten().filter(|chat| self.is_lost(chat));
+        let named = lost.filter_map(|chat| Some((chat.trace_of.clone()?, chat.id.clone())));
+        let entries: HashSet<_> =
+            named.filter(|chat| hidden.contains(chat) && !self.given_up.contains(chat)).collect();
+        let own = hidden.into_iter().filter(|(program, id)| program == VSCODE && !self.erased.contains(id));
+        let own: HashSet<_> = own.map(|(_, id)| id).collect();
+        if entries.is_empty() && own.is_empty() {
+            return;
+        }
+        self.tidying = true;
+        let tx = self.messages.clone();
+        tokio::spawn(async move {
+            let forgotten = if entries.is_empty() { Ok(None) } else { forget(&entries).await };
+            let asked = match forgotten {
+                Ok(None) => HashSet::new(),
+                Ok(Some(count)) => {
+                    tracing::info!("VS Code has deleted {count} removed chats from its list");
+                    entries
+                }
+                Err(e) => {
+                    tracing::warn!("Removed chats stay in the list of VS Code: {e:#}");
+                    entries
+                }
+            };
+            let _ = tx.send(HubMessage::Tidied { asked, erased: erase(own).await });
+        });
+    }
+
     fn publish_chats_of(&self, harness: &str, error: Option<String>) {
-        let titles = self.store.titles(harness).unwrap_or_default();
-        let own = self.store.own_chats(harness).unwrap_or_default();
+        let hidden =
+            if harness == VSCODE { self.store.hidden_chats().unwrap_or_default() } else { HashSet::new() };
+        let program = |chat: &Chat| chat.trace_of.clone().unwrap_or_else(|| harness.to_owned());
+        let shown = |chat: &&Chat| {
+            (chat.trace_of.is_none() || self.is_lost(chat)) && !hidden.contains(&(program(chat), chat.id.clone()))
+        };
+        let shown: Vec<_> = self.chats.get(harness).into_iter().flatten().filter(shown).collect();
+        let programs: HashSet<String> = shown.iter().map(|chat| program(chat)).collect();
+        let noted = |program: String| {
+            let titles = self.store.titles(&program).unwrap_or_default();
+            let own = self.store.own_chats(&program).unwrap_or_default();
+            (program, (titles, own))
+        };
+        let noted: HashMap<_, _> = programs.into_iter().map(noted).collect();
         let mut users = HashMap::new();
         for room in self.store.rooms().unwrap_or_default() {
-            for column in room.columns.into_iter().filter(|c| c.harness.as_deref() == Some(harness)) {
-                if let Some(id) = column.session_id {
-                    users.insert(id, json!({"room": room.path, "agent": column.agent}));
+            for column in room.columns {
+                if let (Some(program), Some(id)) = (column.harness, column.session_id) {
+                    users.insert((program, id), json!({"room": room.path, "agent": column.agent}));
                 }
             }
         }
-        let chat = |chat: &Chat| {
-            json!({"harness": harness, "id": chat.id, "project": chat.project, "updated_at": chat.updated_at,
+        let chat = |chat: &&Chat| {
+            let key = (program(chat), chat.id.clone());
+            let (titles, own) = &noted[&key.0];
+            json!({"harness": key.0, "id": chat.id, "project": chat.project, "updated_at": chat.updated_at,
                    "title": titles.get(&chat.id).unwrap_or(&chat.title), "own": chat.own || own.contains(&chat.id),
-                   "used_by": users.get(&chat.id)})
+                   "lost": chat.trace_of.is_some(), "used_by": users.get(&key)})
         };
-        let chats: Vec<_> = self.chats.get(harness).into_iter().flatten().map(chat).collect();
+        let chats: Vec<_> = shown.iter().map(chat).collect();
         self.publish(json!({"type": "chats", "harness": harness, "chats": chats, "error": error}));
     }
 

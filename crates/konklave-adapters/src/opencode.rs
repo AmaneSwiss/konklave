@@ -149,6 +149,7 @@ pub async fn chats(places: &Places) -> Result<Vec<Chat>> {
         updated_at: session["updated"].as_u64().unwrap_or(0),
         own: false,
         project: session["directory"].as_str().unwrap_or_default().to_owned(),
+        trace_of: None,
     };
     Ok(all.as_array().into_iter().flatten().map(chat).collect())
 }

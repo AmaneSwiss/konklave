@@ -72,6 +72,7 @@ pub fn chats(cwd: &Path) -> Vec<Chat> {
         updated_at: 1_797_000_000_000 - at * 86_400_000,
         own,
         project: project.into(),
+        trace_of: None,
     };
     (0..).zip(all).map(chat).filter(|c| !removed.contains(&c.id)).collect()
 }

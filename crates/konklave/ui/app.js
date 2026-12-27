@@ -1498,7 +1498,7 @@ const moment = (at) => `${formatDay(at)}, ${formatTime(at)}`;
 /** Everything the list shows: one group per room, then one per folder without a room. */
 function groupsOf(rooms, chats) {
   const column = (room) => (c) => ({ source: { kind: "column", room: room.path, agent: c.agent }, title: c.title ?? c.agent, given: c.title, harness: c.harness, at: c.updated_at, entries: c.entries, left: !c.harness, room });
-  const program = (c) => ({ source: { kind: "program", harness: c.harness, id: c.id, project: c.project }, title: c.title || t("chats.untitled"), harness: c.harness, at: c.updated_at, own: c.own });
+  const program = (c) => ({ source: { kind: "program", harness: c.harness, id: c.id, project: c.project }, title: c.title || t("chats.untitled"), harness: c.harness, at: c.updated_at, own: c.own, lost: c.lost });
   const free = chats.filter((c) => !c.used_by).sort((a, b) => b.updated_at - a.updated_at);
   const byFolder = Map.groupBy(free, (c) => c.project);
   const order = (room) => room.current ? 0 : room.runs ? 1 : 2;
@@ -1512,8 +1512,11 @@ function groupsOf(rooms, chats) {
 /** Does a model of a room work with this chat? */
 const isActive = (row) => row.left === false;
 
+/** A chat of VS Code itself. Konklave can only delete it while VS Code is closed. */
+const isInVsCode = (row) => row.harness === "vscode";
+
 const describe = (row) => [isActive(row) && t("rooms.active"), row.harness && (PROGRAMS[row.harness] ?? row.harness), row.entries !== undefined && counted("entries", row.entries), row.at > 0 && moment(row.at),
-  row.left && t("rooms.left"), row.own === false && t("chats.foreign")].filter(Boolean).join(" · ");
+  row.left && t("rooms.left"), row.lost ? t("chats.lost") : row.own === false && t("chats.foreign")].filter(Boolean).join(" · ");
 
 /**
  * All rooms with their chats, and what the programs keep besides. `source`: the chat that is shown at first.
@@ -1527,7 +1530,7 @@ function Rooms({ source, onAdd, onClose }) {
   useEffect(() => { run({ type: "list_chats" }); }, []);
   // Every answer lists what is really left.
   useEffect(() => setLeaving(new Set()), [store.rooms, ...programs.map(([, found]) => found)]);
-  const show = (chat) => { store.dialog = null; setView({ chat }); run({ type: "read_chat", source: chat }); };
+  const show = (chat, lost) => { store.dialog = null; setView({ chat }); if (!lost) run({ type: "read_chat", source: chat }); };
   useEffect(() => { if (source) show(source); }, []);
   // A dialog that changes while it is open, for example because it was cleared, is read again.
   const shownKey = view.chat && keyOf(view.chat), lastShown = useRef(null);
@@ -1558,11 +1561,13 @@ function Rooms({ source, onAdd, onClose }) {
   };
   const removeAll = (rows) => {
     if (rows.length === 1) return removeOne(rows[0]);
-    const foreign = rows.filter((row) => row.own === false).length;
-    if (confirm(t(foreign ? "chats.all_foreign_confirm" : "chats.all_confirm", { count: rows.length, foreign }))) remove(rows);
+    const kept = rows.filter(isInVsCode).length, foreign = rows.filter((row) => row.own === false && !isInVsCode(row)).length;
+    const question = kept === rows.length ? "chats.all_vscode_confirm" : foreign ? "chats.all_foreign_confirm" : "chats.all_confirm";
+    const note = kept > 0 && kept < rows.length ? ` ${t("chats.some_vscode", { count: kept })}` : "";
+    if (confirm(t(question, { count: rows.length, foreign }) + note)) remove(rows);
   };
   const removeOne = (row) => {
-    const question = row.source.kind === "program" ? row.own ? "rooms.chat_confirm" : "chats.foreign_confirm" : row.left ? "rooms.left_confirm" : "rooms.column_confirm";
+    const question = row.source.kind === "program" ? isInVsCode(row) ? "chats.vscode_confirm" : row.lost ? "chats.lost_confirm" : row.own ? "rooms.chat_confirm" : "chats.foreign_confirm" : row.left ? "rooms.left_confirm" : "rooms.column_confirm";
     if (confirm(t(question, { title: row.title, program: PROGRAMS[row.harness] }))) remove([row]);
   };
   const rename = (row) => {
@@ -1577,7 +1582,7 @@ function Rooms({ source, onAdd, onClose }) {
   const removeRoom = (group) => confirm(t("rooms.remove_confirm", { room: baseName(group.path), path: group.path })) && run({ type: "remove_room", path: group.path }).then((done) => done && setView({}));
   const addTo = (room, from = null) => onAdd(room.current ? { chat: from } : { room: room.path, taken: room.columns.filter((c) => c.harness).map((c) => c.agent), chat: from });
 
-  const Row = (row) => html`<li key=${keyOf(row.source)}><button class=${isActive(row) ? "active" : ""} aria-current=${chosen === row} disabled=${leaving.has(keyOf(row.source))} onClick=${() => show(row.source)}>
+  const Row = (row) => html`<li key=${keyOf(row.source)}><button class=${isActive(row) ? "active" : ""} aria-current=${chosen === row} disabled=${leaving.has(keyOf(row.source))} onClick=${() => show(row.source, row.lost)}>
     <b style=${row.room?.current && find(row.source.agent) ? { color: hue(row.source.agent) } : null}>${row.title}</b><span>${describe(row)}</span></button></li>`;
   const Group = (group) => {
     const rows = group.rows.filter((row) => fits(row, group.path)), { room } = group;
@@ -1614,12 +1619,12 @@ function Rooms({ source, onAdd, onClose }) {
       <section class="view" aria-label=${chosen?.title ?? t("rooms.create")}>
         ${view.create !== undefined ? html`<${NewRoom} key=${view.create} path=${view.create} folders=${outside.map((group) => group.path)} onBack=${() => setView({})} onDone=${(path) => { setView({}); setNote(t("rooms.opening", { room: baseName(path) })); }} />`
           : chosen ? html`<header><button class="back" onClick=${() => setView({})}>${t("rooms.back")}</button><div><h3>${chosen.title}</h3><span>${describe(chosen)}</span></div></header>
-            <div class="actions"><button class="primary" aria-expanded=${!!view.importing} onClick=${() => setView({ ...view, importing: !view.importing })}>${t("rooms.import")}</button>
+            <div class="actions">${!chosen.lost && html`<button class="primary" aria-expanded=${!!view.importing} onClick=${() => setView({ ...view, importing: !view.importing })}>${t("rooms.import")}</button>`}
               <button onClick=${() => rename(chosen)}>${t("rooms.rename")}</button>
               ${chosen.left === false && html`<button class="danger" onClick=${() => clear(chosen)}>${t("rooms.clear")}</button>`}<button class="danger" onClick=${() => removeOne(chosen)}>${t("rooms.delete")}</button></div>
             ${view.importing && html`<${ImportForm} key=${keyOf(chosen.source)} row=${chosen} rooms=${rooms.filter((room) => room.exists)} onNew=${(room) => addTo(room, chosen.source)}
               onSent=${(room) => { setView({ chat: chosen.source }); if (!room.current) setNote(t("rooms.opening", { room: baseName(room.path) })); }} />`}
-            <${Kept} source=${chosen.source} />`
+            ${chosen.lost ? html`<p class="note">${t("chats.lost_hint", { program: PROGRAMS[chosen.harness] ?? chosen.harness })}</p>` : html`<${Kept} source=${chosen.source} />`}`
           : html`<p class="empty">${t("rooms.choose")}</p>`}
       </section>
     </div><//>`;
@@ -1704,7 +1709,7 @@ function jumpTo(seq) {
 const MODES = ["system", "light", "dark"];
 const THEMES = ["konklave", "slate", "paper", "contrast"];
 
-const PROGRAMS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", opencode: "opencode", abacus: "Abacus CLI", sim: "Sim" };
+const PROGRAMS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", opencode: "opencode", abacus: "Abacus CLI", vscode: "VS Code", sim: "Sim" };
 // Programs that also work without an account.
 const ACCOUNT_OPTIONAL = ["opencode"];
 

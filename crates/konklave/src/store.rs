@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS records (
     at INTEGER NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (room, seq)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS chats (harness TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (harness, id));
+CREATE TABLE IF NOT EXISTS hidden (harness TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (harness, id));
 CREATE TABLE IF NOT EXISTS titles (kind TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY (kind, id));
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, room TEXT NOT NULL, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
@@ -228,6 +229,19 @@ impl Store {
     pub fn own_chats(&self, harness: &str) -> Result<HashSet<String>> {
         let mut query = self.db.prepare("SELECT id FROM chats WHERE harness = ?1")?;
         let rows = query.query_map([harness], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Remembers that the human removed this chat. VS Code goes on listing it.
+    pub fn hide_chat(&self, harness: &str, id: &str) -> Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO hidden (harness, id) VALUES (?1, ?2)", [harness, id])?;
+        Ok(())
+    }
+
+    /// Program and id of the chats that the human removed.
+    pub fn hidden_chats(&self) -> Result<HashSet<(String, String)>> {
+        let mut query = self.db.prepare("SELECT harness, id FROM hidden")?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

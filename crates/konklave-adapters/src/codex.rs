@@ -78,20 +78,24 @@ pub async fn catalog(cwd: &Path) -> Result<Vec<ModelInfo>> {
     Ok(models.into_iter().filter(|m| !m.hidden).map(|m| m.info).collect())
 }
 
-/// Chats of all projects.
+/// All but the threads of sub-agents, which belong to another chat. Unasked, Codex leaves out those of `codex exec`.
+const SOURCES: [&str; 5] = ["cli", "vscode", "exec", "appServer", "unknown"];
+
+/// Chats of all projects, also the archived ones.
 pub async fn chats(cwd: &Path) -> Result<Vec<Chat>> {
     let mut process = open(cwd)?;
     let early = &mut Vec::new();
     hello(&mut process, early).await?;
     let mut found = Vec::new();
-    let mut cursor = Value::Null;
-    for page in 0..50 {
+    let (mut cursor, mut archived) = (Value::Null, false);
+    for page in 0..100 {
         // Without `modelProviders`, chats with another provider would be missing.
-        let params = json!({"limit": 100, "modelProviders": [], "cursor": cursor});
+        let params = json!({"limit": 100, "modelProviders": [], "sourceKinds": SOURCES, "archived": archived,
+                            "cursor": cursor});
         let result = request(&mut process, early, 10 + page, "thread/list", params).await?;
         found.extend(result["data"].as_array().into_iter().flatten().map(chat));
         cursor = result["nextCursor"].clone();
-        if cursor.is_null() {
+        if cursor.is_null() && std::mem::replace(&mut archived, true) {
             break;
         }
     }
@@ -159,6 +163,7 @@ fn chat(thread: &Value) -> Chat {
         updated_at: thread["updatedAt"].as_u64().unwrap_or(0) * 1000,
         own: thread["originator"] == "konklave",
         project: string(&thread["cwd"]),
+        trace_of: None,
     }
 }
 

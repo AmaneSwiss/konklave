@@ -2,6 +2,7 @@
 //!
 //! Everything in here is pure: the files and commands that deliver the text are in `chats.rs`.
 
+use crate::vscode::path_of;
 use crate::{clip, epoch_ms};
 use konklave_core::{Entry, Millis, Purpose, Sender};
 use serde_json::Value;
@@ -271,6 +272,77 @@ pub fn antigravity(lines: impl Iterator<Item = Value>) -> History {
     reader.finish()
 }
 
+/// A chat of VS Code in the form that it has there in memory.
+pub fn vscode(chat: &Value) -> History {
+    let mut reader = Reader::default();
+    for request in chat["requests"].as_array().into_iter().flatten() {
+        let asked = request["timestamp"].as_u64();
+        reader.human(asked, str_of(&request["message"]["text"]));
+        let answered = request["responseTimestamp"].as_u64().or(asked);
+        // An answer is cut wherever something stands between the words.
+        let mut text = String::new();
+        let flush = |reader: &mut Reader, text: &mut String| reader.message(answered, &std::mem::take(text));
+        for (at, part) in request["response"].as_array().into_iter().flatten().enumerate() {
+            match str_of(&part["kind"]) {
+                // The rest of a code block whose content became a change to a file.
+                "" if part["value"].as_str().is_some_and(|value| value.trim() == "```") => {}
+                "" => text.push_str(str_of(&part["value"])),
+                "inlineReference" => text.push_str(&reference(part)),
+                "toolInvocationSerialized" => {
+                    let detail = vscode_detail(part);
+                    if detail.is_empty() {
+                        continue;
+                    }
+                    flush(&mut reader, &mut text);
+                    let (id, begun) = (str_of(&part["toolCallId"]), part["startedAt"].as_u64().or(answered));
+                    reader.tool(begun, id, str_of(&part["toolId"]), &detail);
+                    if part["isComplete"] == true {
+                        let output = &part["toolSpecificData"]["terminalCommandOutput"]["text"];
+                        reader.result(id, part["resultError"] != true, str_of(output));
+                    }
+                }
+                "textEditGroup" => {
+                    flush(&mut reader, &mut text);
+                    let id = format!("edit-{at}");
+                    reader.tool(answered, &id, "edit", str_of(&part["uri"]["fsPath"]));
+                    reader.result(&id, true, "");
+                }
+                _ => {}
+            }
+        }
+        flush(&mut reader, &mut text);
+    }
+    reader.finish()
+}
+
+/// A file or a name in the program, to which the window of VS Code links.
+fn reference(part: &Value) -> String {
+    let target = &part["inlineReference"];
+    let path = [&target["path"], &target["uri"]["path"]].into_iter().find_map(|path| path.as_str());
+    let name = [&part["name"], &target["name"]].into_iter().find_map(|name| name.as_str());
+    let name = name.or_else(|| path?.rsplit('/').next()).unwrap_or_default();
+    if name.is_empty() { String::new() } else { format!("`{name}`") }
+}
+
+/// The command, otherwise the sentence that VS Code shows for the tool. Links in it have no words, only an address.
+fn vscode_detail(part: &Value) -> String {
+    if let Some(command) = part["toolSpecificData"]["commandLine"]["original"].as_str() {
+        return command.to_owned();
+    }
+    let said = |text: &Value| {
+        text.as_str().or_else(|| text["value"].as_str()).filter(|t| !t.is_empty()).map(str::to_owned)
+    };
+    let text = said(&part["pastTenseMessage"]).or_else(|| said(&part["invocationMessage"])).unwrap_or_default();
+    let mut pieces = text.split("[](");
+    let mut detail = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        let (address, rest) = piece.split_once(')').unwrap_or((piece, ""));
+        detail.push_str(&path_of(address));
+        detail.push_str(rest);
+    }
+    detail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +452,39 @@ mod tests {
                 "7 shell(ls) Some(true) a",
                 "8 write({\"path\":\"b\"}) Some(false) declined",
                 "6 model Ok"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chat_of_vs_code_keeps_words_together_and_names_changed_files() {
+        let tool = |id: &str, more: Value| {
+            let mut tool = json!({"kind": "toolInvocationSerialized", "toolCallId": id, "toolId": id, "startedAt": 7,
+                                  "isComplete": true});
+            tool.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            tool
+        };
+        let response = json!([
+            {"kind": "thinking", "value": "Hm"},
+            {"value": "See "}, {"kind": "inlineReference", "inlineReference": {"path": "/a/b.rs"}}, {"value": "."},
+            tool("read", json!({"pastTenseMessage": {"value": "Read [](file:///a/b.rs), all"}})),
+            tool("hidden", json!({"invocationMessage": ""})),
+            tool("run", json!({"resultError": true, "toolSpecificData": {"commandLine": {"original": "ls"}}})),
+            {"value": "\n```\n"}, {"kind": "codeblockUri"},
+            {"kind": "textEditGroup", "uri": {"fsPath": "/a/c.rs"}},
+            {"value": "\n```\n"}, {"value": "Done"}]);
+        let chat = json!({"requests": [{"timestamp": 5, "responseTimestamp": 6, "message": {"text": "Go"},
+                                        "response": response}]});
+        let file = path_of("file:///a/b.rs");
+        assert_eq!(
+            told(&vscode(&chat)),
+            [
+                "5 human Go",
+                "6 model See `b.rs`.",
+                &*format!("7 read(Read {file}, all) Some(true) "),
+                "7 run(ls) Some(false) ",
+                "6 edit(/a/c.rs) Some(true) ",
+                "6 model Done"
             ]
         );
     }

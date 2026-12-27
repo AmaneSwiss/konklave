@@ -818,11 +818,14 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "futures-util",
  "konklave-core",
+ "rusqlite",
  "serde",
  "serde_json",
  "sys-locale",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 

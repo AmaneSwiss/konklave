@@ -14,6 +14,7 @@ mod platform;
 mod process;
 mod sim;
 pub mod templates;
+mod vscode;
 
 pub use accounts::{ACCOUNTS, sign_in, signed_in};
 pub use chats::{Chat, ChatRef, Places, chats, continues, dialog, remove_chats};
@@ -29,6 +30,9 @@ use konklave_core::{
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// Keeps chats without being a harness: VS Code.
+pub use vscode::{NAME as VSCODE, erase, forget};
 
 pub const HARNESSES: [&str; 6] = ["claude", "codex", "antigravity", "opencode", "abacus", "sim"];
 

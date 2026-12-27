@@ -7,10 +7,13 @@
 //! computer the keyring may not answer yet, and Antigravity would count as signed out. It has no option for that, so
 //! Konklave makes it believe that there is no keyring. Links lead from its folder to the file. Konklave never opens it.
 
+use crate::chats::{Chat, changed_at, is_id, lines, title_of};
 use crate::platform::{private_dir, program};
 use crate::process::JsonProcess;
+use crate::{history, vscode};
 use anyhow::{Context, Result, bail};
-use konklave_core::human;
+use konklave_core::{Entry, human};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -148,9 +151,64 @@ pub fn holds(folder: &Path, id: &str) -> bool {
     folder.join(CLI).join(CHATS).join(format!("{id}.db")).is_file()
 }
 
+/// The chats in this folder, from its files. Antigravity names them only while it is signed in, and leaves out those
+/// that nobody has written in.
+pub fn kept(folder: &Path, own: bool) -> Vec<Chat> {
+    let cli = folder.join(CLI);
+    let projects = projects(&cli).unwrap_or_else(|e| {
+        tracing::warn!("{}: {e:#}", cli.display());
+        HashMap::new()
+    });
+    let files = std::fs::read_dir(cli.join(CHATS)).into_iter().flatten().flatten().map(|file| file.path());
+    let chat = |file: PathBuf| {
+        let id = file.file_stem()?.to_str().filter(|id| is_id(id))?.to_owned();
+        if file.extension().is_none_or(|ending| ending != "db") {
+            return None;
+        }
+        let project = projects.get(&id).cloned().unwrap_or_default();
+        Some(Chat {
+            title: first_words(folder, &id).unwrap_or_default(),
+            updated_at: changed_at(&file),
+            own,
+            project,
+            trace_of: None,
+            id,
+        })
+    };
+    files.filter_map(chat).collect()
+}
+
+/// Folder in which each chat was started.
+fn projects(cli: &Path) -> Result<HashMap<String, String>> {
+    let index = cli.join("conversation_summaries.db");
+    if !index.is_file() {
+        return Ok(HashMap::new());
+    }
+    let db = vscode::open(&index)?;
+    let mut query = db.prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")?;
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+    let first = |folders: String| {
+        let folders: Vec<String> = serde_json::from_str(&folders).unwrap_or_default();
+        folders.first().map(|folder| vscode::path_of(folder)).unwrap_or_default()
+    };
+    Ok(rows.map(|row| row.map(|(id, folders)| (id, first(folders)))).collect::<Result<_, _>>()?)
+}
+
+fn first_words(folder: &Path, id: &str) -> Option<String> {
+    let said = history::antigravity(lines(&transcript_in(folder, id)?).ok()?);
+    said.into_iter().find_map(|(_, entry)| match entry {
+        Entry::Input { text, .. } => Some(title_of(&text)).filter(|title| !title.is_empty()),
+        _ => None,
+    })
+}
+
 /// What was said in a chat, as Antigravity itself writes it down.
 pub fn transcript(id: &str, rooms: &Path) -> Option<PathBuf> {
     let (folder, _) = folders(rooms).into_iter().find(|(folder, _)| holds(folder, id))?;
+    transcript_in(&folder, id)
+}
+
+fn transcript_in(folder: &Path, id: &str) -> Option<PathBuf> {
     let logs = folder.join(CLI).join("brain").join(id).join(".system_generated/logs");
     ["transcript_full.jsonl", "transcript.jsonl"]
         .into_iter()
@@ -158,11 +216,15 @@ pub fn transcript(id: &str, rooms: &Path) -> Option<PathBuf> {
         .find(|file| file.is_file())
 }
 
-/// Antigravity removes the chats of the human itself. Its command does not know the folders of Konklave, so the files
-/// in there are removed here.
+/// Antigravity removes the chats of the human itself, except for the record of what was said. Its command does not know
+/// the folders of Konklave, so everything in there is removed here.
 pub async fn remove_chat(id: &str, rooms: &Path) -> Result<()> {
     let found = folders(rooms).into_iter().find(|(folder, _)| holds(folder, id));
     let (folder, own) = found.with_context(|| human!("chat.unknown"))?;
+    let cli = folder.join(CLI);
+    // The main file goes last. If something fails before, the chat stays visible and can be tried again.
+    crate::chats::delete(&cli.join("brain").join(id))?;
+    crate::chats::delete(&cli.join("annotations").join(format!("{id}.pbtxt")))?;
     if !own {
         let mut command = Command::new(program(PROGRAM));
         command.args(["conversations", "clean", "--yes", id]).stdin(Stdio::null()).kill_on_drop(true);
@@ -172,12 +234,8 @@ pub async fn remove_chat(id: &str, rooms: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    let cli = folder.join(CLI);
-    let file = |end: &str| cli.join(CHATS).join(format!("{id}.db{end}"));
-    let rest = [cli.join("brain").join(id), cli.join("annotations").join(format!("{id}.pbtxt"))];
-    // The main file goes last. If something fails before, the chat stays visible and can be tried again.
-    for part in rest.into_iter().chain([file("-wal"), file("-shm"), file("")]) {
-        crate::chats::delete(&part)?;
+    for end in ["-wal", "-shm", ""] {
+        crate::chats::delete(&cli.join(CHATS).join(format!("{id}.db{end}")))?;
     }
     Ok(())
 }
@@ -273,9 +331,25 @@ mod tests {
             let logs = cli.join("brain").join(id).join(".system_generated/logs");
             std::fs::create_dir_all(&logs).unwrap();
             std::fs::create_dir_all(cli.join(CHATS)).unwrap();
-            std::fs::write(logs.join("transcript.jsonl"), "").unwrap();
+            let said = r#"{"type": "USER_INPUT", "content": "<USER_REQUEST>\nHello\nyou\n</USER_REQUEST>"}"#;
+            std::fs::write(logs.join("transcript.jsonl"), said).unwrap();
             std::fs::write(cli.join(CHATS).join(format!("{id}.db")), "").unwrap();
         }
+        let index = rusqlite::Connection::open(cli.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                r#"CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT);
+                   INSERT INTO conversation_summaries VALUES ('one', '["file:///a%20b","file:///c"]'), ('gone', '');"#,
+            )
+            .unwrap();
+        std::fs::write(cli.join(CHATS).join("one.db-wal"), "").unwrap();
+        let mut found: Vec<_> = kept(&rooms.join("a").join(OWN), true)
+            .into_iter()
+            .map(|chat| (chat.id, chat.title, chat.project))
+            .collect();
+        found.sort();
+        let chat = |id: &str, project: String| (id.to_owned(), "Hello".to_owned(), project);
+        assert_eq!(found, [chat("one", vscode::path_of("file:///a%20b")), chat("two", String::new())]);
         assert!(transcript("one", &rooms).is_some());
         remove_chat("one", &rooms).await.unwrap();
         assert!(remove_chat("one", &rooms).await.is_err(), "it is gone");

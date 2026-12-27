@@ -23,7 +23,7 @@ export async function cleanUp(...dirs) {
 }
 
 /** Environment for a home folder of its own. */
-export const homeOf = (home) => ({ HOME: home, USERPROFILE: home, CODEX_HOME: undefined, CLAUDE_CONFIG_DIR: undefined, XDG_DATA_HOME: undefined });
+export const homeOf = (home) => ({ HOME: home, USERPROFILE: home, CODEX_HOME: undefined, CLAUDE_CONFIG_DIR: undefined, XDG_DATA_HOME: undefined, XDG_CONFIG_HOME: undefined });
 
 /** With `home`, the programs find an empty home folder, and no chats of whoever runs the test. */
 export async function start(dataDir, agents, { project = dataDir, cwd, language = "en_US.UTF-8", bin = BIN, update = false, home = null } = {}) {

@@ -3,11 +3,11 @@
 //!
 //! Codex, opencode and Antigravity do that themselves. Claude Code and the Abacus CLI have no command for it, so their
 //! files are read and removed here. That is the only place where Konklave touches files of the programs. Renaming
-//! is not among it: a title that the human gives stays in Konklave.
+//! is not among it: a title that the human gives stays in Konklave. What VS Code keeps goes its own way, see there.
 
 use crate::history::{self, History};
 use crate::platform::{find, real_path};
-use crate::{abacus, acp, antigravity, claude, codex, opencode, sim, unknown};
+use crate::{abacus, acp, antigravity, claude, codex, opencode, sim, unknown, vscode};
 use anyhow::{Context, Result, bail};
 use konklave_core::{Millis, human};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,10 @@ pub struct Chat {
     pub own: bool,
     /// Folder in which the program was running.
     pub project: String,
+    /// Program that the chat belongs to, if this is only its entry in the list of VS Code. The program may have
+    /// removed the chat long ago.
+    #[serde(skip)]
+    pub trace_of: Option<String>,
 }
 
 /// Names a chat of a program.
@@ -59,6 +63,7 @@ pub async fn chats(harness: &str, places: &Places) -> Result<Vec<Chat>> {
             "sim" => Ok(sim::chats(&places.cwd)),
             "claude" => in_background(|| Ok(on_disk(&Claude::new()?))).await,
             "abacus" => in_background(|| Ok(on_disk(&Abacus::new()?))).await,
+            vscode::NAME => in_background(vscode::chats).await,
             other => bail!(unknown(other)),
         }
     };
@@ -126,6 +131,7 @@ pub async fn dialog(chat: &ChatRef, places: &Places) -> Result<History> {
                 })
                 .await
             }
+            vscode::NAME => in_background(move || vscode::dialog(&chat.id)).await,
             other => bail!(unknown(other)),
         }
     };
@@ -141,7 +147,7 @@ pub fn continues(chat: &ChatRef, harness: &str, cwd: &Path, copies: &Path) -> bo
 }
 
 /// Ids become file names and arguments of a command line.
-fn is_id(id: &str) -> bool {
+pub(crate) fn is_id(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
 }
 
@@ -155,7 +161,7 @@ async fn in_background<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Sen
 }
 
 /// The lines of a file that are JSON. One that is still being written is skipped.
-fn lines(file: &Path) -> Result<impl Iterator<Item = Value> + use<>> {
+pub(crate) fn lines(file: &Path) -> Result<impl Iterator<Item = Value> + use<>> {
     let file = File::open(file).with_context(|| human!("chat.unknown"))?;
     let lines = BufReader::new(file).split(b'\n').map_while(|line| line.ok());
     Ok(lines.filter_map(|line| serde_json::from_slice(&line).ok()))
@@ -190,12 +196,14 @@ fn on_disk<L: Layout>(layout: &L) -> Vec<Chat> {
             return None;
         }
         let (title, project) = layout.read(&file)?;
-        let changed = fs::metadata(&file).and_then(|m| m.modified()).ok();
-        let updated_at =
-            changed.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as Millis);
-        Some(Chat { id, title, updated_at, own: false, project })
+        Some(Chat { id, title, updated_at: changed_at(&file), own: false, project, trace_of: None })
     };
     files.filter_map(|file| chat(file.path())).collect()
+}
+
+pub(crate) fn changed_at(file: &Path) -> Millis {
+    let changed = fs::metadata(file).and_then(|m| m.modified()).ok();
+    changed.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as Millis)
 }
 
 /// The main file of a chat. Different projects can end up in the same folder, because special characters are lost in
@@ -268,8 +276,9 @@ impl Layout for Claude {
         Some((title.or_else(|| first().map(title_of)).unwrap_or_default(), project))
     }
 
+    /// Besides the folder next to the chat: earlier versions of the files that it changed, and what its hooks set.
     fn companions(&self, folder: &Path, id: &str) -> Vec<PathBuf> {
-        vec![folder.join(id)]
+        vec![folder.join(id), self.0.join("file-history").join(id), self.0.join("session-env").join(id)]
     }
 }
 
@@ -306,8 +315,13 @@ impl Layout for Abacus {
 /// First line of a message, as a title. Skips the situation report that Konklave puts in front.
 pub(crate) fn title_of(text: &str) -> String {
     let mut lines = text.lines().map(str::trim);
-    let line = lines.find(|l| !l.is_empty() && !["[Room: ", "[房间："].iter().any(|report| l.starts_with(report)));
+    let line = lines.find(|l| !l.is_empty() && !is_report(l));
     crate::clip(line.unwrap_or_default(), 120)
+}
+
+/// Does a message begin with the situation report? Then Konklave sent it.
+pub(crate) fn is_report(text: &str) -> bool {
+    ["[Room: ", "[房间："].iter().any(|report| text.starts_with(report))
 }
 
 /// The lines at the beginning and at the end of a file. Lines that were cut are dropped.
@@ -386,6 +400,8 @@ mod tests {
         place.write(&folder, "foreign.jsonl", &[said("/other/project", "x")]);
         place.write(&folder.join("a"), "subagent.jsonl", &[]);
         place.write(&folder.join("memory"), "MEMORY.md", &[]);
+        let versions = place.0.join("file-history");
+        ["a", "b"].iter().for_each(|id| place.write(&versions.join(id), "0123@v1", &[]));
 
         let chats = on_disk(&claude);
         let mut titles: Vec<_> = chats.iter().map(|c| (&*c.id, &*c.title, c.project == project)).collect();
@@ -397,6 +413,7 @@ mod tests {
         let remove = [named("foreign", &project), named("a", &project), named("memory", &project)];
         assert!(remove_files(&claude, &remove).is_err());
         assert_eq!(names(&folder), ["b.jsonl", "foreign.jsonl", "memory"]);
+        assert_eq!(names(&versions), ["b"]);
         assert!(file_of(&claude, &named("b", &project)).is_ok());
     }
 
