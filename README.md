@@ -415,7 +415,11 @@ which compiles for the other systems, to `target/tools/`:
 
 The version is set in `Cargo.toml` and nowhere else. `build.sh` updates `Cargo.lock` to match, commit both together.
 
-On GitHub, pushing a tag such as `0.1.0` builds all programs and publishes them as a release of that name. The tag has to match the version in `Cargo.toml`, otherwise nothing is built. Programs you built yourself never update themselves.
+On GitHub, pushing a tag such as `0.1.0` builds all programs and publishes them as a release of that name. The tag has to match the version in `Cargo.toml`, otherwise nothing is built.
+
+Programs that you build with `build.sh` or `cargo build --release` are complete ones: they carry the version from `Cargo.toml` and update
+themselves as soon as there is a newer release on GitHub. If you change something and want to keep it, raise the version or switch off
+*Update at startup*. Only builds for development, without `--release`, never replace themselves.
 
 ## License
 

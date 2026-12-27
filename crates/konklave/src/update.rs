@@ -1,7 +1,7 @@
 //! Replaces the program with a newer release when it starts.
 //!
-//! Only programs that were built for a release know their number. A program somebody built themselves is never
-//! replaced. Whatever goes wrong here, Konklave starts with the version it has.
+//! It makes no difference who built the program: the version in `Cargo.toml` counts. Only builds for development, without
+//! `--release`, have no number and are never replaced. Whatever goes wrong here, Konklave starts with the version it has.
 
 use crate::say;
 use anyhow::{Context, Result, bail, ensure};
@@ -13,8 +13,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Set when building for a release: its tag, for example `0.1.0`.
-const RELEASE: Option<&str> = option_env!("KONKLAVE_VERSION");
+/// The version of this program, for example `0.1.0`. The workflow names the tag of the release, the test other ones.
+const RELEASE: Option<&str> = match option_env!("KONKLAVE_VERSION") {
+    Some(tag) if !tag.is_empty() => Some(tag),
+    _ if cfg!(debug_assertions) => None,
+    _ => Some(env!("CARGO_PKG_VERSION")),
+};
 /// Fixed at build time, so that nothing at runtime can redirect the download. Only the test sets another one.
 const RELEASES: &str = match option_env!("KONKLAVE_RELEASES") {
     Some(url) => url,
@@ -22,7 +26,7 @@ const RELEASES: &str = match option_env!("KONKLAVE_RELEASES") {
 };
 
 pub fn version() -> &'static str {
-    RELEASE.filter(|tag| !tag.is_empty()).unwrap_or(env!("CARGO_PKG_VERSION"))
+    RELEASE.unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 /// The three numbers of a tag such as `0.1.0`, in the order in which versions compare.
@@ -37,7 +41,7 @@ pub enum Check {
     Current,
     /// The tag of a newer release.
     Newer(String),
-    /// This program was not built for a release, so it cannot tell which is newer. The tag of the newest release.
+    /// This program was built for development and stays as it is. The tag of the newest release.
     Unnumbered(String),
 }
 

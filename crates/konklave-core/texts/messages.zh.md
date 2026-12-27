@@ -540,7 +540,7 @@ Konklave 已是最新（版本 {version}）。
 有新版本 {tag}。
 
 ## update.unnumbered
-最新版本是 {tag}。此程序为自行构建，不知道自己的编号，因此保持不变。
+最新版本是 {tag}。此程序为开发构建，因此保持不变。使用 build.sh 或 cargo build --release 可构建能自动更新的程序。
 
 ## update.check_failed
 无法查询最新版本：{error}

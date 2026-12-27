@@ -541,7 +541,7 @@ Konklave ist aktuell (Version {version}).
 Die neuere Version {tag} ist da.
 
 ## update.unnumbered
-Die neuste Version ist {tag}. Dieses Programm ist selbst gebaut und kennt seine Nummer nicht, darum bleibt es, wie es ist.
+Die neuste Version ist {tag}. Dieses Programm ist ein Entwicklungsbau und bleibt darum, wie es ist. Mit build.sh oder cargo build --release entsteht eines, das sich aktualisiert.
 
 ## update.check_failed
 Die neuste Version liess sich nicht abfragen: {error}
